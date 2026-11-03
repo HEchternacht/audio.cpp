@@ -32,7 +32,7 @@ struct Yue2ModelConfig {
     float timestep_shift = 1.0F;
 };
 
-struct Yue2VaeConfig {
+struct Yue2VAEConfig {
     int sample_rate = 48000;
     int64_t channels = 2;
     int64_t latent_dim = 64;
@@ -55,13 +55,13 @@ struct Yue2SamplingConfig {
 struct Yue2GenerationConfig {
     Yue2SamplingConfig abc;
     Yue2SamplingConfig semantic;
-    int64_t ode_steps = 32;
+    int64_t ode_steps = 8;
     int64_t context = kContextTokens;
 };
 
 struct Yue2Config {
     Yue2ModelConfig model;
-    Yue2VaeConfig vae;
+    Yue2VAEConfig vae;
     Yue2GenerationConfig generation;
 };
 
@@ -71,14 +71,22 @@ enum class Yue2CotMode {
     Full,
 };
 
+enum class Yue2StopAfter {
+    Abc,
+    Semantic,
+    Audio,
+};
+
 struct Yue2Request {
     std::string style;
     std::string lyrics;
     Yue2CotMode cot = Yue2CotMode::Full;
+    Yue2StopAfter stop_after = Yue2StopAfter::Audio;
     std::string abc;
-    std::vector<int32_t> semantic_codes;
+    std::vector<int32_t> semantic_prefix;
     std::vector<float> nar_noise;
-    uint64_t seed = 831001;
+    bool export_semantic = false;
+    uint64_t seed = 1234;
     float cfg_scale = -1.0F;
     Yue2GenerationConfig generation;
 };
@@ -100,6 +108,9 @@ struct Yue2SemanticResult {
 const char * cot_mode_name(Yue2CotMode mode) noexcept;
 Yue2CotMode parse_cot_mode(const std::string & value);
 const char * cot_instruction(Yue2CotMode mode) noexcept;
+const char * stop_after_name(Yue2StopAfter stage) noexcept;
+Yue2StopAfter parse_stop_after(const std::string & value);
 float request_guidance_scale(const Yue2Request & request) noexcept;
+std::string semantic_codes_to_json(const std::vector<int32_t> & codes);
 
 }  // namespace engine::models::yue2

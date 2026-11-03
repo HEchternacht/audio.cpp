@@ -51,11 +51,14 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 
 #define AUDIOCPP_ABI_VERSION_MAJOR 0
-#define AUDIOCPP_ABI_VERSION_MINOR 1
+#define AUDIOCPP_ABI_VERSION_MINOR 2
 #define AUDIOCPP_ABI_VERSION_PATCH 0
 
 /* Packed as (major << 16) | (minor << 8) | patch. A caller built against a
- * different MAJOR must not use the library. */
+ * different MAJOR must not use the library. MINOR increments when entry points
+ * are added -- nothing is removed or changed -- so a caller needing a newer one
+ * can require a minimum; PATCH is behaviour only and must not be gated on. See
+ * docs/c_api.md. */
 AUDIOCPP_API uint32_t audiocpp_abi_version(void);
 
 /* audio.cpp's own build version, e.g. "0.2.1". Borrowed, static lifetime. */
@@ -177,7 +180,7 @@ AUDIOCPP_API const char * audiocpp_model_description(const audiocpp_model * mode
 
 /* Capability queries. `task` is one of the tokens audiocpp_task_name()
  * enumerates -- "vad", "asr", "diar", "sep", "gen", "tts", "clon", "vc",
- * "s2s", "align", "vdes", "spk", "svc", "midi" -- and `mode` is "offline" or
+ * "s2s", "align", "vdes", "spk", "svc", "midi", "wake", "cls" -- and `mode` is "offline" or
  * "streaming".
  *
  * Returns 1 when supported and 0 otherwise, which includes a task or mode this
@@ -232,7 +235,7 @@ AUDIOCPP_API audiocpp_status audiocpp_model_option(const audiocpp_model * model,
 /* Session                                                             */
 /* ------------------------------------------------------------------ */
 
-/* backend is "cpu", "cuda", "hip"/"rocm", "vulkan", "metal" or "best";
+/* backend is "cpu", "cuda", "hip"/"rocm", "vulkan", "metal", "webgpu" or "best";
  * NULL means "cpu". device and threads mirror --device / --threads. */
 typedef struct audiocpp_backend_config {
     const char * backend;
@@ -248,6 +251,11 @@ AUDIOCPP_API audiocpp_status audiocpp_session_create(const audiocpp_model * mode
                                                       const audiocpp_backend_config * backend_config,
                                                       const audiocpp_options * options,
                                                       audiocpp_session ** out_session);
+/* Same operation with an explicit backend implementation. NULL/empty means default. */
+AUDIOCPP_API audiocpp_status audiocpp_session_create_with_impl(
+    const audiocpp_model * model, const char * task, const char * mode,
+    const audiocpp_backend_config * backend_config, const char * impl,
+    const audiocpp_options * options, audiocpp_session ** out_session);
 AUDIOCPP_API void            audiocpp_session_free(audiocpp_session * session);
 
 AUDIOCPP_API const char * audiocpp_session_family(const audiocpp_session * session);
@@ -369,6 +377,21 @@ AUDIOCPP_API audiocpp_status audiocpp_request_set_artifact_meta(audiocpp_request
 AUDIOCPP_API audiocpp_status audiocpp_request_set_option(audiocpp_request * request,
                                                          const char * key,
                                                          const char * value);
+
+/* Sets a list-valued request option -- the transport for the `*_list` option
+ * types the model spec already declares. `values` is `count` UTF-8 strings,
+ * copied into the request, so neither the array nor the strings need outlive
+ * the call. A second call with the same key REPLACES the list rather than
+ * appending, matching set_option's assignment semantics.
+ *
+ * List options live in their own map, so a key set here is not visible to a
+ * family reading single-valued options and vice versa; a family declares which
+ * one it wants by the type it puts in its spec. `count` may be 0, which sets an
+ * empty list -- distinct from never setting the key at all. */
+AUDIOCPP_API audiocpp_status audiocpp_request_set_option_array(audiocpp_request * request,
+                                                               const char * key,
+                                                               const char * const * values,
+                                                               size_t count);
 
 /* ------------------------------------------------------------------ */
 /* Result                                                              */

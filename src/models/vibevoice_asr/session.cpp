@@ -4,8 +4,9 @@
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
 #include "engine/framework/runtime/options.h"
+#include "engine/framework/runtime/partial_text.h"
 #include "engine/framework/sampling/torch_random.h"
-#include "engine/models/silero_vad/session.h"
+#include "engine/framework/runtime/registry.h"
 
 #include <ggml.h>
 
@@ -130,31 +131,20 @@ runtime::AudioBuffer pad_audio_tail(runtime::AudioBuffer audio, int64_t target_f
     return audio;
 }
 
-size_t common_prefix_size(const std::string & lhs, const std::string & rhs) {
-    const size_t limit = std::min(lhs.size(), rhs.size());
-    size_t size = 0;
-    while (size < limit && lhs[size] == rhs[size]) {
-        ++size;
-    }
-    return size;
-}
-
 void emit_transcript_delta(
     const runtime::StreamEventCallback & sink,
     const runtime::Transcript & transcript,
-    std::string & emitted_text) {
+    runtime::PartialTextPublisher & partials) {
     if (!sink || transcript.text.empty()) {
         return;
     }
-    const size_t prefix_size = common_prefix_size(emitted_text, transcript.text);
-    if (prefix_size == transcript.text.size()) {
-        emitted_text = transcript.text;
+    std::string delta = partials.publish(transcript.text);
+    if (delta.empty()) {
         return;
     }
     runtime::StreamEvent event;
-    event.partial_text = runtime::Transcript{transcript.text.substr(prefix_size), transcript.language};
+    event.partial_text = runtime::Transcript{std::move(delta), transcript.language};
     sink(event);
-    emitted_text = transcript.text;
 }
 
 std::string append_streaming_transcript(
@@ -1025,7 +1015,7 @@ runtime::IOfflineVoiceTaskSession & VibeVoiceASRSession::vad_session() {
     if (vad_session_ == nullptr) {
         runtime::ModelLoadRequest load_request;
         load_request.model_path = vad_model_path_;
-        vad_model_ = engine::models::silero_vad::load_silero_vad_model(load_request);
+        vad_model_ = runtime::load_vad_model(load_request);
         auto session = vad_model_->create_task_session(
             runtime::TaskSpec{runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline},
             runtime::SessionOptions{options().backend, {}});
@@ -1070,7 +1060,7 @@ VibeVoiceASRSpeechFeatures VibeVoiceASRSession::encode_streaming_chunk(
 
 VibeVoiceDecoderResult VibeVoiceASRSession::append_stream_embedding(
     const std::vector<float> & embedding,
-    VibeVoiceDecoderCachedState & state,
+    VibeVoiceQwen2CachedState & state,
     int64_t & steps) {
     const int64_t cache_capacity = streaming_decoder_cache_capacity(
         assets_->config.decoder.max_position_embeddings,
@@ -1083,7 +1073,7 @@ VibeVoiceDecoderResult VibeVoiceASRSession::append_stream_embedding(
 VibeVoiceDecoderResult VibeVoiceASRSession::append_stream_suffix(
     const std::vector<float> & embeddings,
     int64_t steps_to_append,
-    VibeVoiceDecoderCachedState & state,
+    VibeVoiceQwen2CachedState & state,
     int64_t & steps) {
     if (steps_to_append <= 0) {
         throw std::runtime_error("VibeVoice-ASR streaming suffix requires positive steps");
@@ -1108,7 +1098,7 @@ void VibeVoiceASRSession::ensure_streaming_decoder_state(const VibeVoiceASRReque
     streaming_history_steps_ = prompt_embeddings.steps;
     text_decoder_.set_pinned_prefix_steps(prompt_embeddings.steps);
     auto prefill = text_decoder_.prefill_embeddings(prompt_embeddings.values, streaming_history_steps_);
-    streaming_decoder_state_ = std::make_unique<VibeVoiceDecoderCachedState>();
+    streaming_decoder_state_ = std::make_unique<VibeVoiceQwen2CachedState>();
     text_decoder_.reset_cached_state(*streaming_decoder_state_, std::move(prefill.state));
     text_decoder_.prepare_cached_state(
         *streaming_decoder_state_,
@@ -1119,7 +1109,7 @@ void VibeVoiceASRSession::ensure_streaming_decoder_state(const VibeVoiceASRReque
 std::string VibeVoiceASRSession::generate_streaming_text_chunk(
     const VibeVoiceASRRequest & request,
     VibeVoiceDecoderResult next_logits,
-    VibeVoiceDecoderCachedState & state,
+    VibeVoiceQwen2CachedState & state,
     int64_t & steps) {
     std::vector<int32_t> generated;
     generated.reserve(static_cast<size_t>(std::min<int64_t>(request.generation.max_new_tokens, 256)));
@@ -1293,7 +1283,7 @@ runtime::TaskResult VibeVoiceASRSession::run_single(const VibeVoiceASRRequest & 
     text_decoder_.set_pinned_prefix_steps(0);
     auto prefill = text_decoder_.prefill_prompt(prompt.input_ids, speech.values, prompt.speech_positions);
     const uint64_t rng_call_offset = (speech.next_rng_index + 3ull) / 4ull;
-    std::string emitted_text;
+    runtime::PartialTextPublisher partials;
     std::function<void(const std::vector<int32_t> &)> token_callback;
     if (task_.mode == runtime::RunMode::Streaming && stream_event_sink_ != nullptr) {
         token_callback = [&](const std::vector<int32_t> & partial_tokens) {
@@ -1302,7 +1292,7 @@ runtime::TaskResult VibeVoiceASRSession::run_single(const VibeVoiceASRRequest & 
             emit_transcript_delta(
                 stream_event_sink_,
                 runtime::Transcript{partial_text, request.language},
-                emitted_text);
+                partials);
         };
     }
     auto generated = generate_tokens(request, prompt, std::move(prefill), rng_call_offset, token_callback);
@@ -1314,7 +1304,7 @@ runtime::TaskResult VibeVoiceASRSession::run_single(const VibeVoiceASRRequest & 
         emit_transcript_delta(
             stream_event_sink_,
             runtime::Transcript{decoded.text, request.language},
-            emitted_text);
+            partials);
     }
     const auto post_end = Clock::now();
 
@@ -1362,7 +1352,7 @@ std::vector<int32_t> VibeVoiceASRSession::generate_greedy_or_sample(
     VibeVoiceDecoderPrefillOutput prefill,
     uint64_t rng_call_offset,
     const std::function<void(const std::vector<int32_t> &)> & token_callback) {
-    VibeVoiceDecoderCachedState state;
+    VibeVoiceQwen2CachedState state;
     text_decoder_.reset_cached_state(state, std::move(prefill.state));
     std::vector<int32_t> generated;
     generated.reserve(static_cast<size_t>(std::min<int64_t>(request.generation.max_new_tokens, 4096)));
@@ -1411,7 +1401,7 @@ std::vector<int32_t> VibeVoiceASRSession::generate_beam(
     const std::function<void(const std::vector<int32_t> &)> & token_callback) {
     struct Beam {
         std::vector<int32_t> generated;
-        std::unique_ptr<VibeVoiceDecoderCachedState> state;
+        std::unique_ptr<VibeVoiceQwen2CachedState> state;
         double score = 0.0;
         bool done = false;
     };
@@ -1438,7 +1428,7 @@ std::vector<int32_t> VibeVoiceASRSession::generate_beam(
     for (const auto & item : first) {
         Beam beam;
         beam.generated.push_back(item.token);
-        beam.state = std::make_unique<VibeVoiceDecoderCachedState>();
+        beam.state = std::make_unique<VibeVoiceQwen2CachedState>();
         text_decoder_.reset_cached_state(*beam.state, prefill.state);
         beam.score = item.log_prob;
         beam.done = item.token == tokenizer_.eos_id();
@@ -1522,13 +1512,13 @@ std::vector<int32_t> VibeVoiceASRSession::generate_beam(
         for (auto & candidate : candidates) {
             ++parent_use_count[candidate.parent];
         }
-        std::vector<std::vector<std::unique_ptr<VibeVoiceDecoderCachedState>>> cloned_parent_states(beams.size());
+        std::vector<std::vector<std::unique_ptr<VibeVoiceQwen2CachedState>>> cloned_parent_states(beams.size());
         for (size_t parent = 0; parent < beams.size(); ++parent) {
             if (parent_use_count[parent] > 1 && beams[parent].state != nullptr) {
                 auto & clones = cloned_parent_states[parent];
                 clones.reserve(parent_use_count[parent] - 1);
                 for (size_t clone = 1; clone < parent_use_count[parent]; ++clone) {
-                    auto state = std::make_unique<VibeVoiceDecoderCachedState>();
+                    auto state = std::make_unique<VibeVoiceQwen2CachedState>();
                     const int64_t cache_capacity = prompt_tokens +
                         static_cast<int64_t>(beams[parent].generated.size()) + 1;
                     text_decoder_.clone_cached_state(*beams[parent].state, *state, cache_capacity);

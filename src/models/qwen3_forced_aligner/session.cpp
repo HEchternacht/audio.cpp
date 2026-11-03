@@ -108,7 +108,9 @@ Qwen3ForcedAlignerSession::Qwen3ForcedAlignerSession(
           option_weight_type(options, "qwen3_forced_aligner.weight_type", engine::assets::TensorStorageType::Native))),
       tokenizer_(assets_),
       frontend_(assets_),
-      audio_encoder_(assets_, execution_context(), audio_encoder_graph_arena_bytes_, audio_encoder_weight_storage_type_),
+      audio_encoder_(assets_->model_weights, assets_->config.audio_encoder,
+          execution_context(), {audio_encoder_graph_arena_bytes_, audio_encoder_weight_storage_type_, "qwen3_forced_aligner.audio_encoder"},
+          assets_->config.audio_encoder_binding),
       thinker_(
           assets_,
           execution_context(),
@@ -239,7 +241,9 @@ runtime::TaskResult Qwen3ForcedAlignerSession::run_single(const runtime::TaskReq
     auto timestamps = processor_.parse_timestamps(
         align_prompt.words,
         timestamp_ids,
-        assets_->config.sample_rate,
+        // Timestamps are milliseconds of real audio time; convert them into the
+        // uploaded audio's sample domain, not the frontend's 16 kHz frame.
+        request.audio_input->sample_rate,
         audio_frames,
         request_clamp_timestamps_to_audio(request));
     const auto postprocess_end = Clock::now();

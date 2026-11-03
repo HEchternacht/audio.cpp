@@ -3,7 +3,8 @@
 #include "engine/framework/core/backend.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/lookup_modules.h"
-#include "engine/framework/modules/transformers/qwen_causal_decoder.h"
+#include "engine/framework/modules/packed_linear_weights.h"
+#include "engine/framework/modules/transformers/causal_decoder.h"
 #include "engine/framework/modules/weight_binding.h"
 
 #include <algorithm>
@@ -42,30 +43,39 @@ struct Yue2SamplerScratch {
     std::vector<double> weights;
 };
 
-engine::modules::QwenDecoderLayerWeights load_layer(
+engine::modules::DecoderLayerWeights load_layer(
     core::BackendWeightStore & store,
     const assets::TensorSource & source,
     const Yue2ModelConfig & config,
     assets::TensorStorageType storage_type,
-    int64_t layer) {
+    int64_t layer,
+    bool packed_projections) {
     const std::string prefix = "model.layers." + std::to_string(layer);
-    engine::modules::QwenDecoderLayerWeights out;
+    engine::modules::DecoderLayerWeights out;
     out.input_norm = binding::norm_weight_from_source(store, source, prefix + ".input_layernorm", config.hidden_size);
-    out.self_attention.q_weight = store.load_tensor(
-        source,
-        prefix + ".self_attn.q_proj.weight",
-        storage_type,
-        {config.attention_heads * config.head_dim, config.hidden_size});
-    out.self_attention.k_weight = store.load_tensor(
-        source,
-        prefix + ".self_attn.k_proj.weight",
-        storage_type,
-        {config.kv_heads * config.head_dim, config.hidden_size});
-    out.self_attention.v_weight = store.load_tensor(
-        source,
-        prefix + ".self_attn.v_proj.weight",
-        storage_type,
-        {config.kv_heads * config.head_dim, config.hidden_size});
+    if (packed_projections) {
+        out.self_attention.qkv_weight = engine::modules::PackedLinearWeightsBuilder({config.hidden_size,
+            {{prefix + ".self_attn.q_proj.weight", std::nullopt, config.attention_heads * config.head_dim},
+             {prefix + ".self_attn.k_proj.weight", std::nullopt, config.kv_heads * config.head_dim},
+             {prefix + ".self_attn.v_proj.weight", std::nullopt, config.kv_heads * config.head_dim}}, false, true})
+            .build(store, source, storage_type).weight;
+    } else {
+        out.self_attention.q_weight = store.load_tensor(
+            source,
+            prefix + ".self_attn.q_proj.weight",
+            storage_type,
+            {config.attention_heads * config.head_dim, config.hidden_size});
+        out.self_attention.k_weight = store.load_tensor(
+            source,
+            prefix + ".self_attn.k_proj.weight",
+            storage_type,
+            {config.kv_heads * config.head_dim, config.hidden_size});
+        out.self_attention.v_weight = store.load_tensor(
+            source,
+            prefix + ".self_attn.v_proj.weight",
+            storage_type,
+            {config.kv_heads * config.head_dim, config.hidden_size});
+    }
     out.self_attention.out_weight = store.load_tensor(
         source,
         prefix + ".self_attn.o_proj.weight",
@@ -74,22 +84,29 @@ engine::modules::QwenDecoderLayerWeights load_layer(
     out.q_norm = binding::norm_weight_from_source(store, source, prefix + ".self_attn.q_norm", config.head_dim);
     out.k_norm = binding::norm_weight_from_source(store, source, prefix + ".self_attn.k_norm", config.head_dim);
     out.post_norm = binding::norm_weight_from_source(store, source, prefix + ".post_attention_layernorm", config.hidden_size);
-    out.mlp.gate_proj = binding::linear_from_source(
-        store,
-        source,
-        prefix + ".mlp.gate_proj",
-        storage_type,
-        config.intermediate_size,
-        config.hidden_size,
-        false);
-    out.mlp.up_proj = binding::linear_from_source(
-        store,
-        source,
-        prefix + ".mlp.up_proj",
-        storage_type,
-        config.intermediate_size,
-        config.hidden_size,
-        false);
+    if (packed_projections) {
+        out.mlp.gate_up_proj = engine::modules::PackedLinearWeightsBuilder({config.hidden_size,
+            {{prefix + ".mlp.gate_proj.weight", std::nullopt, config.intermediate_size},
+             {prefix + ".mlp.up_proj.weight", std::nullopt, config.intermediate_size}}, false, true})
+            .build(store, source, storage_type);
+    } else {
+        out.mlp.gate_proj = binding::linear_from_source(
+            store,
+            source,
+            prefix + ".mlp.gate_proj",
+            storage_type,
+            config.intermediate_size,
+            config.hidden_size,
+            false);
+        out.mlp.up_proj = binding::linear_from_source(
+            store,
+            source,
+            prefix + ".mlp.up_proj",
+            storage_type,
+            config.intermediate_size,
+            config.hidden_size,
+            false);
+    }
     out.mlp.down_proj = binding::linear_from_source(
         store,
         source,
@@ -101,12 +118,13 @@ engine::modules::QwenDecoderLayerWeights load_layer(
     return out;
 }
 
-engine::modules::QwenCausalDecodeRuntimeWeights load_prefix_weights(
+engine::modules::CausalDecoderRuntimeWeights load_prefix_weights(
     core::BackendWeightStore & store,
     const assets::TensorSource & source,
     const Yue2ModelConfig & config,
-    assets::TensorStorageType storage_type) {
-    engine::modules::QwenCausalDecodeRuntimeWeights weights;
+    assets::TensorStorageType storage_type,
+    bool packed_projections) {
+    engine::modules::CausalDecoderRuntimeWeights weights;
     weights.token_embedding = store.load_tensor(
         source,
         "model.embed_tokens.weight",
@@ -114,13 +132,13 @@ engine::modules::QwenCausalDecodeRuntimeWeights load_prefix_weights(
         {config.vocab_size, config.hidden_size});
     weights.stack.layers.reserve(static_cast<size_t>(config.layers));
     for (int64_t layer = 0; layer < config.layers; ++layer) {
-        weights.stack.layers.push_back(load_layer(store, source, config, storage_type, layer));
+        weights.stack.layers.push_back(load_layer(store, source, config, storage_type, layer, packed_projections));
     }
     return weights;
 }
 
 void load_generation_weights(
-    engine::modules::QwenCausalDecodeRuntimeWeights & weights,
+    engine::modules::CausalDecoderRuntimeWeights & weights,
     core::BackendWeightStore & store,
     const assets::TensorSource & source,
     const Yue2ModelConfig & config,
@@ -136,13 +154,14 @@ void load_generation_weights(
         false);
 }
 
-engine::modules::QwenCausalDecodeRuntimeConfig make_runtime_config(
+engine::modules::CausalDecoderRuntimeConfig make_runtime_config(
     const Yue2ModelConfig & config,
     core::BackendType backend_type,
     size_t prefill_graph_arena_bytes,
     size_t decode_graph_arena_bytes,
-    int64_t logits_size = 0) {
-    engine::modules::QwenCausalDecodeRuntimeConfig out;
+    int64_t logits_size = 0,
+    bool packed_projections = false) {
+    engine::modules::CausalDecoderRuntimeConfig out;
     out.trace_name = "yue2.ar";
     out.prefill_graph_arena_bytes = prefill_graph_arena_bytes;
     out.decode_graph_arena_bytes = decode_graph_arena_bytes;
@@ -156,17 +175,21 @@ engine::modules::QwenCausalDecodeRuntimeConfig make_runtime_config(
     out.decoder.stack.rope_theta = config.rope_theta;
     out.decoder.stack.rope_type = GGML_ROPE_TYPE_NEOX;
     out.decoder.stack.use_qk_norm = true;
-    out.decoder.stack.runtime.attention.prefill_mode = engine::modules::QwenDecoderAttentionMode::FlashGroupedViewKV;
-    out.decoder.stack.runtime.attention.static_mode = engine::modules::QwenDecoderAttentionMode::FlashGroupedViewKV;
-    out.decoder.stack.runtime.static_cache.update_mode = engine::modules::QwenDecoderStaticCacheUpdateMode::DirectSetRows;
+    if (packed_projections) {
+        out.decoder.stack.qkv_layout = engine::modules::DecoderQKVLayout::PackedQKV;
+        out.decoder.stack.runtime.mlp.mode = engine::modules::DecoderMLPMode::PackedGateUp;
+    }
+    out.decoder.stack.runtime.attention.prefill_mode = engine::modules::DecoderAttentionMode::FlashGroupedViewKV;
+    out.decoder.stack.runtime.attention.static_mode = engine::modules::DecoderAttentionMode::FlashGroupedViewKV;
+    out.decoder.stack.runtime.static_cache.update_mode = engine::modules::DecoderStaticCacheUpdateMode::DirectSetRows;
     out.decoder.stack.runtime.static_cache.set_rows_mode =
-        engine::modules::QwenDecoderStaticCacheSetRowsMode::BackendViewOptimized;
+        engine::modules::DecoderStaticCacheSetRowsMode::BackendViewOptimized;
     if (backend_type == core::BackendType::Cuda || backend_type == core::BackendType::Hip ||
         backend_type == core::BackendType::Vulkan) {
         out.decoder.static_cache_type = GGML_TYPE_F16;
     }
     out.decoder.logits_size = logits_size > 0 ? logits_size : config.vocab_size;
-    out.decoder.logits_mode = engine::modules::QwenCausalDecoderLogitsMode::LastStep;
+    out.decoder.logits_mode = engine::modules::CausalDecoderLogitsMode::LastStep;
     out.readback_round_type = GGML_TYPE_BF16;
     return out;
 }
@@ -219,7 +242,7 @@ runtime::TransformerBatchedKVState make_cfg_batched_state(
 void apply_repetition_penalty(
     std::vector<float> & logits,
     const std::vector<int32_t> & emitted,
-    const Yue2ArSamplingWindow & window) {
+    const Yue2ARSamplingWindow & window) {
     const float penalty = window.sampling.repetition_penalty;
     if (penalty == 1.0F || emitted.empty()) {
         return;
@@ -357,7 +380,7 @@ int32_t sample_from_allowed_ranges(
 int32_t sample_token(
     std::vector<float> & logits,
     const std::vector<int32_t> & emitted,
-    const Yue2ArSamplingWindow & window,
+    const Yue2ARSamplingWindow & window,
     std::mt19937 & rng,
     Yue2SamplerScratch & scratch) {
     if (window.begin < 0 || window.end <= window.begin ||
@@ -394,7 +417,7 @@ int32_t compact_semantic_index(int32_t token) {
 int32_t sample_semantic_token(
     std::vector<float> & logits,
     const std::vector<int32_t> & emitted,
-    const Yue2ArSamplingWindow & window,
+    const Yue2ARSamplingWindow & window,
     std::mt19937 & rng,
     Yue2SamplerScratch & scratch) {
     if (static_cast<int64_t>(logits.size()) != kCodecSize + 1 ||
@@ -453,18 +476,20 @@ core::TensorValue view_linear_rows(
 
 }  // namespace
 
-struct Yue2ArRuntime::Impl {
+struct Yue2ARRuntime::Impl {
     Impl(
         core::ExecutionContext & execution,
         std::shared_ptr<const Yue2Assets> assets,
         assets::TensorStorageType weight_type,
         size_t weight_context_bytes,
         size_t prefill_graph_arena_bytes,
-        size_t decode_graph_arena_bytes)
+        size_t decode_graph_arena_bytes,
+        bool packed_projections,
+        int64_t kv_cache_alignment)
         : execution(execution),
           assets(std::move(assets)),
-          weight_type(weight_type) {
-        const auto total_start = Clock::now();
+          weight_type(weight_type),
+          decode_cache_alignment(kv_cache_alignment) {
         if (!this->assets) {
             throw std::runtime_error("Yue2 AR runtime requires assets");
         }
@@ -475,38 +500,37 @@ struct Yue2ArRuntime::Impl {
             weight_context_bytes);
         const auto & config = this->assets->config.model;
         const auto & source = *this->assets->model_weights;
-        const auto load_start = Clock::now();
-        runtime_weights = load_prefix_weights(*store, source, config, weight_type);
-        engine::debug::timing_log_scalar("yue2.ar.weights_load_ms", engine::debug::elapsed_ms(load_start));
-        const auto upload_start = Clock::now();
+        runtime_weights = load_prefix_weights(*store, source, config, weight_type, packed_projections);
         store->upload();
-        engine::debug::timing_log_scalar("yue2.ar.prefix_weights_upload_ms", engine::debug::elapsed_ms(upload_start));
-        engine::debug::timing_log_scalar("yue2.ar.weights_upload_ms", engine::debug::elapsed_ms(upload_start));
         runtime_config = make_runtime_config(
             config,
             execution.backend_type(),
             prefill_graph_arena_bytes,
-            decode_graph_arena_bytes);
+            decode_graph_arena_bytes,
+            0,
+            packed_projections);
         abc_runtime_config = make_runtime_config(
             config,
             execution.backend_type(),
             prefill_graph_arena_bytes,
             decode_graph_arena_bytes,
-            kAbcEndToken + 1);
+            kAbcEndToken + 1,
+            packed_projections);
         semantic_runtime_config = make_runtime_config(
             config,
             execution.backend_type(),
             prefill_graph_arena_bytes,
             decode_graph_arena_bytes,
-            kCodecSize + 1);
-        engine::debug::timing_log_scalar("yue2.ar.init_total_ms", engine::debug::elapsed_ms(total_start));
+            kCodecSize + 1,
+            packed_projections);
+        semantic_runtime_config.batched_attention_alignment = execution.backend_type() == core::BackendType::Cuda && decode_cache_alignment > 1
+            ? decode_cache_alignment : 0;
     }
 
     struct PrefixStateGraph {
         PrefixStateGraph(Impl & owner, int64_t steps)
             : owner(&owner),
               steps(steps) {
-            const auto total_start = Clock::now();
             const auto & config = owner.assets->config.model;
             ggml_init_params params{owner.runtime_config.prefill_graph_arena_bytes, nullptr, true};
             ctx.reset(ggml_init(params));
@@ -530,7 +554,7 @@ struct Yue2ArRuntime::Impl {
             auto x = engine::modules::EmbeddingModule({config.vocab_size, config.hidden_size})
                          .build(build, ids, owner.runtime_weights.token_embedding);
             x = core::reshape_tensor(build, x, core::TensorShape::from_dims({1, steps, config.hidden_size}));
-            auto stack = engine::modules::QwenDecoderStackModule(owner.runtime_config.decoder.stack)
+            auto stack = engine::modules::DecoderStackModule(owner.runtime_config.decoder.stack)
                              .build(build, x, pos, owner.runtime_weights.stack, std::nullopt, mask);
             keys.reserve(stack.state.layers.size());
             values.reserve(stack.state.layers.size());
@@ -557,21 +581,24 @@ struct Yue2ArRuntime::Impl {
                     ggml_cast(ctx.get(), value_value.tensor, GGML_TYPE_F16),
                     value_value.shape,
                     GGML_TYPE_F16);
-                auto * key = ggml_cpy(ctx.get(), key_value.tensor, ggml_dup_tensor(ctx.get(), key_value.tensor));
-                auto * value = ggml_cpy(ctx.get(), value_value.tensor, ggml_dup_tensor(ctx.get(), value_value.tensor));
+                key_values.push_back(core::make_tensor(state_build, GGML_TYPE_F16, layer.key->shape));
+                value_values.push_back(core::make_tensor(state_build, GGML_TYPE_F16, layer.value->shape));
+                auto * key = ggml_cpy(ctx.get(), key_value.tensor, key_values.back().tensor);
+                auto * value = ggml_cpy(ctx.get(), value_value.tensor, value_values.back().tensor);
                 ggml_set_output(key);
                 ggml_set_output(value);
                 keys.push_back(key);
                 values.push_back(value);
-                key_values.push_back(core::make_tensor(state_build, GGML_TYPE_F16, layer.key->shape));
-                value_values.push_back(core::make_tensor(state_build, GGML_TYPE_F16, layer.value->shape));
+            }
+            state_buffer = ggml_backend_alloc_ctx_tensors(state_ctx.get(), owner.execution.backend());
+            if (state_buffer == nullptr) {
+                throw std::runtime_error("failed to allocate Yue2 AR prefix-state cache");
             }
             graph = ggml_new_graph_custom(ctx.get(), 65536, false);
-            for (auto * key : keys) {
-                ggml_build_forward_expand(graph, key);
-            }
-            for (auto * value : values) {
-                ggml_build_forward_expand(graph, value);
+            // Finish each layer's K/V copies before traversing the next layer.
+            for (size_t layer = 0; layer < keys.size(); ++layer) {
+                ggml_build_forward_expand(graph, keys[layer]);
+                ggml_build_forward_expand(graph, values[layer]);
             }
             gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(owner.execution.backend()));
             if (gallocr == nullptr ||
@@ -579,16 +606,12 @@ struct Yue2ArRuntime::Impl {
                 !ggml_gallocr_alloc_graph(gallocr, graph)) {
                 throw std::runtime_error("failed to allocate Yue2 AR prefix-state graph");
             }
-            state_buffer = ggml_backend_alloc_ctx_tensors(state_ctx.get(), owner.execution.backend());
-            if (state_buffer == nullptr) {
-                throw std::runtime_error("failed to allocate Yue2 AR prefix-state cache");
-            }
-            position_values = engine::modules::qwen_position_ids(steps);
-            mask_values = engine::modules::qwen_causal_prefill_mask_values(1, steps);
+            position_values = engine::modules::decoder_position_ids(steps);
+            mask_values = engine::modules::causal_prefill_mask_values(1, steps);
             ggml_backend_tensor_set(positions, position_values.data(), 0, position_values.size() * sizeof(int32_t));
             ggml_backend_tensor_set(attention_mask, mask_values.data(), 0, mask_values.size() * sizeof(ggml_fp16_t));
             engine::debug::timing_log_scalar("yue2.ar.prefix_state.graph.build_ms", engine::debug::elapsed_ms(build_start));
-            engine::debug::timing_log_scalar("yue2.ar.prefix_state.graph.total_ms", engine::debug::elapsed_ms(total_start));
+            engine::debug::timing_log_context_reservation("yue2.ar.prefix_state.graph", ctx.get());
         }
 
         ~PrefixStateGraph() {
@@ -607,7 +630,6 @@ struct Yue2ArRuntime::Impl {
 
         runtime::TransformerKVState run(const std::vector<int32_t> & tokens) {
             compute(tokens);
-            const auto read_start = Clock::now();
             runtime::TransformerKVState out;
             out.current_end = steps;
             out.layers.resize(keys.size());
@@ -619,19 +641,12 @@ struct Yue2ArRuntime::Impl {
                 core::round_f32_to_bf16_in_place(state.key);
                 core::round_f32_to_bf16_in_place(state.value);
             }
-            engine::debug::timing_log_scalar("yue2.ar.prefix_state.output_read_ms", engine::debug::elapsed_ms(read_start));
             return out;
         }
 
-        Yue2ArDevicePrefixState run_device(const std::vector<int32_t> & tokens) {
+        Yue2ARDevicePrefixState run_device(const std::vector<int32_t> & tokens) {
             compute(tokens);
-            const auto copy_start = Clock::now();
-            for (size_t layer = 0; layer < keys.size(); ++layer) {
-                ggml_backend_tensor_copy(keys[layer], key_values[layer].tensor);
-                ggml_backend_tensor_copy(values[layer], value_values[layer].tensor);
-            }
-            engine::debug::timing_log_scalar("yue2.ar.prefix_state.device_copy_ms", engine::debug::elapsed_ms(copy_start));
-            Yue2ArDevicePrefixState out;
+            Yue2ARDevicePrefixState out;
             out.current_end = steps;
             out.keys = key_values;
             out.values = value_values;
@@ -642,15 +657,11 @@ struct Yue2ArRuntime::Impl {
             if (static_cast<int64_t>(tokens.size()) != steps) {
                 throw std::runtime_error("Yue2 AR prefix-state token size mismatch");
             }
-            const auto upload_start = Clock::now();
             ggml_backend_tensor_set(input, tokens.data(), 0, tokens.size() * sizeof(int32_t));
             ggml_backend_tensor_set(positions, position_values.data(), 0, position_values.size() * sizeof(int32_t));
             ggml_backend_tensor_set(attention_mask, mask_values.data(), 0, mask_values.size() * sizeof(ggml_fp16_t));
-            engine::debug::timing_log_scalar("yue2.ar.prefix_state.input_upload_ms", engine::debug::elapsed_ms(upload_start));
-            const auto compute_start = Clock::now();
             const auto status = core::compute_backend_graph(owner->execution.backend(), graph, nullptr, "yue2.ar.prefix_state");
             ggml_backend_synchronize(owner->execution.backend());
-            engine::debug::timing_log_scalar("yue2.ar.prefix_state.graph_compute_ms", engine::debug::elapsed_ms(compute_start));
             if (status != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Yue2 AR prefix-state graph compute failed");
             }
@@ -676,10 +687,14 @@ struct Yue2ArRuntime::Impl {
 
     std::vector<int32_t> generate(
         const std::vector<int32_t> & prefix,
-        const Yue2ArSamplingWindow & window,
-        uint64_t seed) {
+        const Yue2ARSamplingWindow & window,
+        uint64_t seed,
+        const std::vector<int32_t> & forced) {
         if (prefix.empty()) {
             throw std::runtime_error("Yue2 AR prefix must not be empty");
+        }
+        if (static_cast<int64_t>(forced.size()) > window.max_tokens) {
+            throw std::runtime_error("Yue2 AR forced tokens exceed the sampling window");
         }
         const bool compact_semantic = is_semantic_window(window);
         const bool compact_abc = is_abc_window(window);
@@ -687,54 +702,70 @@ struct Yue2ArRuntime::Impl {
         auto & active_runtime = compact_semantic ? semantic_runtime : (compact_abc ? abc_runtime : runtime);
         const auto total_start = Clock::now();
         engine::debug::timing_log_scalar("yue2.ar.generate.prefix_tokens", prefix.size());
-        engine::debug::timing_log_scalar("yue2.ar.generate.max_tokens", window.max_tokens);
-        auto cache_steps_for = [](int64_t prefix_tokens, int64_t remaining_tokens) {
-            return prefix_tokens + std::min<int64_t>(remaining_tokens, kArDecodeChunkTokens);
+        auto cache_steps_for = [this](int64_t prefix_tokens, int64_t remaining_tokens) {
+            const int64_t required = prefix_tokens + std::min<int64_t>(remaining_tokens, kArDecodeChunkTokens);
+            // Aligned masked capacity enables the existing vector Flash Attention path.
+            return ((required + decode_cache_alignment - 1) / decode_cache_alignment) * decode_cache_alignment;
         };
-        const auto prefill_start = Clock::now();
-        auto prefill = active_runtime->prefill_tokens_into_decode_cache(
-            prefix,
-            cache_steps_for(static_cast<int64_t>(prefix.size()), window.max_tokens));
-        engine::debug::timing_log_scalar("yue2.ar.generate.prefill_ms", engine::debug::elapsed_ms(prefill_start));
-        double start_decode_ms = 0.0;
         std::vector<int32_t> emitted;
         emitted.reserve(static_cast<size_t>(window.max_tokens));
+        emitted.insert(emitted.end(), forced.begin(), forced.end());
+        std::vector<int32_t> forced_prefix;
+        if (!forced.empty()) {
+            forced_prefix.reserve(prefix.size() + forced.size());
+            forced_prefix.insert(forced_prefix.end(), prefix.begin(), prefix.end());
+            forced_prefix.insert(forced_prefix.end(), forced.begin(), forced.end());
+            engine::debug::timing_log_scalar("yue2.ar.generate.forced_tokens", forced.size());
+        }
+        const auto & start_prefix = forced.empty() ? prefix : forced_prefix;
+        int64_t refill_at = static_cast<int64_t>(start_prefix.size()) +
+            std::min<int64_t>(window.max_tokens - static_cast<int64_t>(emitted.size()), kArDecodeChunkTokens);
+        const auto prefill_start = Clock::now();
+        auto prefill = active_runtime->prefill_tokens_into_decode_cache(
+            start_prefix,
+            cache_steps_for(
+                static_cast<int64_t>(start_prefix.size()),
+                window.max_tokens - static_cast<int64_t>(emitted.size())));
+        engine::debug::timing_log_scalar("yue2.ar.generate.prefill_ms", engine::debug::elapsed_ms(prefill_start));
         std::mt19937 rng(static_cast<uint32_t>(seed));
         Yue2SamplerScratch scratch;
-        engine::modules::QwenCausalDecodeStepResult decode_result;
+        engine::modules::CausalDecoderStepResult decode_result;
         decode_result.logits = std::move(prefill.logits);
         decode_result.hidden = std::move(prefill.hidden);
         double sample_ms = 0.0;
         double decode_ms = 0.0;
         double refill_prefill_ms = 0.0;
         int64_t refill_count = 0;
-        for (int64_t step = 0; step < window.max_tokens; ++step) {
+        for (int64_t step = static_cast<int64_t>(emitted.size()); step < window.max_tokens; ++step) {
             const auto sample_start = Clock::now();
             const int32_t token = compact_semantic ?
                 sample_semantic_token(decode_result.logits, emitted, window, rng, scratch) :
                 sample_token(decode_result.logits, emitted, window, rng, scratch);
             sample_ms += engine::debug::elapsed_ms(sample_start);
             if (token == window.stop_token) {
-                engine::debug::timing_log_scalar("yue2.ar.generate.start_decode_ms", start_decode_ms);
                 engine::debug::timing_log_scalar("yue2.ar.generate.sample_ms", sample_ms);
                 engine::debug::timing_log_scalar("yue2.ar.generate.decode_ms", decode_ms);
                 engine::debug::timing_log_scalar("yue2.ar.generate.refill_prefill_ms", refill_prefill_ms);
                 engine::debug::timing_log_scalar("yue2.ar.generate.refill_count", refill_count);
                 engine::debug::timing_log_scalar("yue2.ar.generate.emitted_tokens", emitted.size());
                 engine::debug::timing_log_scalar("yue2.ar.generate.total_ms", engine::debug::elapsed_ms(total_start));
+                if (refill_count > 0) active_runtime->release_prefill_graph();
                 return emitted;
             }
             emitted.push_back(token);
             if (static_cast<int64_t>(emitted.size()) >= window.max_tokens) {
                 break;
             }
-            if (active_runtime->decode_valid_steps() >= active_runtime->decode_cache_steps()) {
+            if (active_runtime->decode_valid_steps() >= active_runtime->decode_cache_steps() ||
+                (decode_cache_alignment > 1 && active_runtime->decode_valid_steps() >= refill_at)) {
                 std::vector<int32_t> refill_prefix;
                 refill_prefix.reserve(prefix.size() + emitted.size());
                 refill_prefix.insert(refill_prefix.end(), prefix.begin(), prefix.end());
                 refill_prefix.insert(refill_prefix.end(), emitted.begin(), emitted.end());
                 const auto refill_prefill_start = Clock::now();
                 const int64_t remaining = window.max_tokens - static_cast<int64_t>(emitted.size());
+                refill_at = static_cast<int64_t>(refill_prefix.size()) +
+                    std::min<int64_t>(remaining, kArDecodeChunkTokens);
                 auto refill = active_runtime->prefill_tokens_into_decode_cache(
                     refill_prefix,
                     cache_steps_for(static_cast<int64_t>(refill_prefix.size()), remaining));
@@ -748,74 +779,95 @@ struct Yue2ArRuntime::Impl {
             active_runtime->decode_token_into(token, decode_result);
             decode_ms += engine::debug::elapsed_ms(decode_start);
         }
-        engine::debug::timing_log_scalar("yue2.ar.generate.start_decode_ms", start_decode_ms);
         engine::debug::timing_log_scalar("yue2.ar.generate.sample_ms", sample_ms);
         engine::debug::timing_log_scalar("yue2.ar.generate.decode_ms", decode_ms);
         engine::debug::timing_log_scalar("yue2.ar.generate.refill_prefill_ms", refill_prefill_ms);
         engine::debug::timing_log_scalar("yue2.ar.generate.refill_count", refill_count);
         engine::debug::timing_log_scalar("yue2.ar.generate.emitted_tokens", emitted.size());
         engine::debug::timing_log_scalar("yue2.ar.generate.total_ms", engine::debug::elapsed_ms(total_start));
+        if (refill_count > 0) active_runtime->release_prefill_graph();
         return emitted;
     }
 
     std::vector<int32_t> generate_cfg(
         const std::vector<int32_t> & positive_prefix,
         const std::vector<int32_t> & negative_prefix,
-        const Yue2ArSamplingWindow & window,
+        const Yue2ARSamplingWindow & window,
         float guidance_scale,
-        uint64_t seed) {
+        uint64_t seed,
+        const std::vector<int32_t> & forced) {
         if (guidance_scale == 1.0F) {
-            return generate(positive_prefix, window, seed);
+            return generate(positive_prefix, window, seed, forced);
+        }
+        if (static_cast<int64_t>(forced.size()) > window.max_tokens) {
+            throw std::runtime_error("Yue2 AR forced tokens exceed the sampling window");
         }
         const bool compact_semantic = is_semantic_window(window);
         const bool compact_abc = is_abc_window(window);
         ensure_generation_runtime(false, compact_semantic, compact_abc);
         auto & positive_runtime = compact_semantic ? semantic_runtime : (compact_abc ? abc_runtime : runtime);
         const auto total_start = Clock::now();
-        engine::debug::timing_log_scalar("yue2.ar.cfg.positive_prefix_tokens", positive_prefix.size());
-        engine::debug::timing_log_scalar("yue2.ar.cfg.negative_prefix_tokens", negative_prefix.size());
-        engine::debug::timing_log_scalar("yue2.ar.cfg.max_tokens", window.max_tokens);
-        engine::debug::timing_log_scalar("yue2.ar.cfg.guidance_scale", static_cast<double>(guidance_scale));
-        const auto positive_prefill_start = Clock::now();
-        auto positive = positive_runtime->prefill_tokens(positive_prefix);
-        engine::debug::timing_log_scalar("yue2.ar.cfg.prefill_positive_ms", engine::debug::elapsed_ms(positive_prefill_start));
-        const auto negative_prefill_start = Clock::now();
-        auto negative = positive_runtime->prefill_tokens(negative_prefix);
-        engine::debug::timing_log_scalar("yue2.ar.cfg.prefill_negative_ms", engine::debug::elapsed_ms(negative_prefill_start));
-        const auto start_decode_start = Clock::now();
-        const int64_t cache_steps =
+        auto append_forced = [&forced](const std::vector<int32_t> & tokens) {
+            std::vector<int32_t> out;
+            out.reserve(tokens.size() + forced.size());
+            out.insert(out.end(), tokens.begin(), tokens.end());
+            out.insert(out.end(), forced.begin(), forced.end());
+            return out;
+        };
+        const auto positive_tokens = append_forced(positive_prefix);
+        const auto negative_tokens = append_forced(negative_prefix);
+        engine::debug::timing_log_scalar("yue2.ar.cfg.positive_prefix_tokens", positive_tokens.size());
+        engine::debug::timing_log_scalar("yue2.ar.cfg.negative_prefix_tokens", negative_tokens.size());
+        if (!forced.empty()) {
+            engine::debug::timing_log_scalar("yue2.ar.cfg.forced_tokens", forced.size());
+        }
+        const auto prefill_start = Clock::now();
+        const int64_t required_cache_steps =
             std::max<int64_t>(
-                static_cast<int64_t>(positive_prefix.size()),
-                static_cast<int64_t>(negative_prefix.size())) +
-            window.max_tokens;
-        positive_runtime->start_decode_tokens_batched(
-            make_cfg_batched_state(positive.state, negative.state),
-            cache_steps);
-        engine::debug::timing_log_scalar("yue2.ar.cfg.start_decode_ms", engine::debug::elapsed_ms(start_decode_start));
+                static_cast<int64_t>(positive_tokens.size()),
+                static_cast<int64_t>(negative_tokens.size())) +
+            window.max_tokens - static_cast<int64_t>(forced.size());
+        const int64_t cache_steps =
+            ((required_cache_steps + decode_cache_alignment - 1) / decode_cache_alignment) * decode_cache_alignment;
+        engine::debug::trace_log_scalar("yue2.ar.cfg.cache_steps", cache_steps);
+        engine::modules::CausalDecoderStepResult positive;
+        engine::modules::CausalDecoderStepResult negative;
+        if (execution.backend_type() == core::BackendType::Metal) {
+            // Preserve host BF16 readback rounding on Metal.
+            auto positive_prefill = positive_runtime->prefill_tokens(positive_tokens);
+            auto negative_prefill = positive_runtime->prefill_tokens(negative_tokens);
+            positive_runtime->start_decode_tokens_batched(
+                make_cfg_batched_state(positive_prefill.state, negative_prefill.state), cache_steps);
+            positive.logits = std::move(positive_prefill.logits);
+            negative.logits = std::move(negative_prefill.logits);
+        } else {
+            auto prefills = positive_runtime->prefill_tokens_into_batched_decode_cache(
+                {positive_tokens, negative_tokens}, cache_steps);
+            positive = std::move(prefills[0]);
+            negative = std::move(prefills[1]);
+        }
+        engine::debug::timing_log_scalar("yue2.ar.cfg.prefill_into_cache_ms", engine::debug::elapsed_ms(prefill_start));
         std::vector<int32_t> emitted;
         emitted.reserve(static_cast<size_t>(window.max_tokens));
+        emitted.insert(emitted.end(), forced.begin(), forced.end());
         std::mt19937 rng(static_cast<uint32_t>(seed));
         Yue2SamplerScratch scratch;
         std::vector<float> logits(positive.logits.size(), 0.0F);
-        double guidance_ms = 0.0;
         double sample_ms = 0.0;
         double decode_batched_ms = 0.0;
-        for (int64_t step = 0; step < window.max_tokens; ++step) {
+        for (int64_t step = static_cast<int64_t>(emitted.size()); step < window.max_tokens; ++step) {
             if (positive.logits.size() != negative.logits.size()) {
                 throw std::runtime_error("Yue2 CFG logits size mismatch");
             }
-            const auto guidance_start = Clock::now();
             for (size_t i = 0; i < logits.size(); ++i) {
                 logits[i] = negative.logits[i] + (positive.logits[i] - negative.logits[i]) * guidance_scale;
             }
-            guidance_ms += engine::debug::elapsed_ms(guidance_start);
             const auto sample_start = Clock::now();
             const int32_t token = compact_semantic ?
                 sample_semantic_token(logits, emitted, window, rng, scratch) :
                 sample_token(logits, emitted, window, rng, scratch);
             sample_ms += engine::debug::elapsed_ms(sample_start);
             if (token == window.stop_token) {
-                engine::debug::timing_log_scalar("yue2.ar.cfg.guidance_ms", guidance_ms);
                 engine::debug::timing_log_scalar("yue2.ar.cfg.sample_ms", sample_ms);
                 engine::debug::timing_log_scalar("yue2.ar.cfg.decode_batched_ms", decode_batched_ms);
                 engine::debug::timing_log_scalar("yue2.ar.cfg.emitted_tokens", emitted.size());
@@ -836,7 +888,6 @@ struct Yue2ArRuntime::Impl {
             positive.logits.assign(batched.logits.begin(), batched.logits.begin() + static_cast<std::ptrdiff_t>(row));
             negative.logits.assign(batched.logits.begin() + static_cast<std::ptrdiff_t>(row), batched.logits.end());
         }
-        engine::debug::timing_log_scalar("yue2.ar.cfg.guidance_ms", guidance_ms);
         engine::debug::timing_log_scalar("yue2.ar.cfg.sample_ms", sample_ms);
         engine::debug::timing_log_scalar("yue2.ar.cfg.decode_batched_ms", decode_batched_ms);
         engine::debug::timing_log_scalar("yue2.ar.cfg.emitted_tokens", emitted.size());
@@ -845,36 +896,32 @@ struct Yue2ArRuntime::Impl {
     }
 
     runtime::TransformerKVState prefill_state(const std::vector<int32_t> & tokens) {
-        const auto start = Clock::now();
-        engine::debug::timing_log_scalar("yue2.ar.prefill_state.tokens", tokens.size());
         const int64_t steps = static_cast<int64_t>(tokens.size());
         if (!prefix_state_graph || !prefix_state_graph->matches(steps)) {
+            prefix_state_graph.reset();
             prefix_state_graph = std::make_unique<PrefixStateGraph>(*this, steps);
         }
         auto state = prefix_state_graph->run(tokens);
-        engine::debug::timing_log_scalar("yue2.ar.prefill_state_ms", engine::debug::elapsed_ms(start));
         return state;
     }
 
-    Yue2ArDevicePrefixState prefill_device_state(const std::vector<int32_t> & tokens) {
-        const auto start = Clock::now();
-        engine::debug::timing_log_scalar("yue2.ar.prefill_state.tokens", tokens.size());
+    Yue2ARDevicePrefixState prefill_device_state(const std::vector<int32_t> & tokens) {
         const int64_t steps = static_cast<int64_t>(tokens.size());
         if (!prefix_state_graph || !prefix_state_graph->matches(steps)) {
+            prefix_state_graph.reset();
             prefix_state_graph = std::make_unique<PrefixStateGraph>(*this, steps);
         }
         auto state = prefix_state_graph->run_device(tokens);
-        engine::debug::timing_log_scalar("yue2.ar.prefill_state_ms", engine::debug::elapsed_ms(start));
         return state;
     }
 
-    static bool is_semantic_window(const Yue2ArSamplingWindow & window) noexcept {
+    static bool is_semantic_window(const Yue2ARSamplingWindow & window) noexcept {
         return window.begin == kCodecOffset &&
             window.end == kCodecOffset + kCodecSize &&
             window.stop_token == kMusicEndToken;
     }
 
-    static bool is_abc_window(const Yue2ArSamplingWindow & window) noexcept {
+    static bool is_abc_window(const Yue2ARSamplingWindow & window) noexcept {
         return window.begin == 0 &&
             window.end == kEodToken &&
             window.stop_token == kAbcEndToken;
@@ -898,16 +945,8 @@ struct Yue2ArRuntime::Impl {
                 execution.backend_type(),
                 "yue2.ar.generation.weights",
                 64ull * 1024ull * 1024ull);
-            const auto bind_start = Clock::now();
             load_generation_weights(runtime_weights, *generation_store, source, config, weight_type);
-            engine::debug::timing_log_scalar(
-                "yue2.ar.generation_weights_bind_ms",
-                engine::debug::elapsed_ms(bind_start));
-            const auto upload_start = Clock::now();
             generation_store->upload();
-            engine::debug::timing_log_scalar(
-                "yue2.ar.generation_weights_upload_ms",
-                engine::debug::elapsed_ms(upload_start));
             ggml_init_params view_params{ggml_tensor_overhead() * 8, nullptr, true};
             generation_view_ctx.reset(ggml_init(view_params));
             if (generation_view_ctx == nullptr) {
@@ -939,20 +978,18 @@ struct Yue2ArRuntime::Impl {
                 std::nullopt,
             };
         }
-        const auto runtime_start = Clock::now();
         if (!active_runtime) {
-            active_runtime = std::make_unique<engine::modules::QwenCausalDecodeRuntime>(
+            active_runtime = std::make_unique<engine::modules::CausalDecoderRuntime>(
                 execution,
                 active_config,
                 compact_semantic ? semantic_runtime_weights : (compact_abc ? abc_runtime_weights : runtime_weights));
         }
         if (require_negative && !active_negative_runtime) {
-            active_negative_runtime = std::make_unique<engine::modules::QwenCausalDecodeRuntime>(
+            active_negative_runtime = std::make_unique<engine::modules::CausalDecoderRuntime>(
                 execution,
                 active_config,
                 compact_semantic ? semantic_runtime_weights : (compact_abc ? abc_runtime_weights : runtime_weights));
         }
-        engine::debug::timing_log_scalar("yue2.ar.runtime_build_ms", engine::debug::elapsed_ms(runtime_start));
         engine::debug::timing_log_scalar("yue2.ar.ensure_generation_ms", engine::debug::elapsed_ms(total_start));
     }
 
@@ -962,63 +999,70 @@ struct Yue2ArRuntime::Impl {
     std::shared_ptr<core::BackendWeightStore> generation_store;
     std::unique_ptr<ggml_context, GgmlContextDeleter> generation_view_ctx;
     assets::TensorStorageType weight_type;
-    engine::modules::QwenCausalDecodeRuntimeConfig runtime_config;
-    engine::modules::QwenCausalDecodeRuntimeConfig abc_runtime_config;
-    engine::modules::QwenCausalDecodeRuntimeConfig semantic_runtime_config;
-    engine::modules::QwenCausalDecodeRuntimeWeights runtime_weights;
-    engine::modules::QwenCausalDecodeRuntimeWeights abc_runtime_weights;
-    engine::modules::QwenCausalDecodeRuntimeWeights semantic_runtime_weights;
-    std::unique_ptr<engine::modules::QwenCausalDecodeRuntime> runtime;
-    std::unique_ptr<engine::modules::QwenCausalDecodeRuntime> negative_runtime;
-    std::unique_ptr<engine::modules::QwenCausalDecodeRuntime> abc_runtime;
-    std::unique_ptr<engine::modules::QwenCausalDecodeRuntime> abc_negative_runtime;
-    std::unique_ptr<engine::modules::QwenCausalDecodeRuntime> semantic_runtime;
-    std::unique_ptr<engine::modules::QwenCausalDecodeRuntime> semantic_negative_runtime;
+    int64_t decode_cache_alignment = 1;
+    engine::modules::CausalDecoderRuntimeConfig runtime_config;
+    engine::modules::CausalDecoderRuntimeConfig abc_runtime_config;
+    engine::modules::CausalDecoderRuntimeConfig semantic_runtime_config;
+    engine::modules::CausalDecoderRuntimeWeights runtime_weights;
+    engine::modules::CausalDecoderRuntimeWeights abc_runtime_weights;
+    engine::modules::CausalDecoderRuntimeWeights semantic_runtime_weights;
+    std::unique_ptr<engine::modules::CausalDecoderRuntime> runtime;
+    std::unique_ptr<engine::modules::CausalDecoderRuntime> negative_runtime;
+    std::unique_ptr<engine::modules::CausalDecoderRuntime> abc_runtime;
+    std::unique_ptr<engine::modules::CausalDecoderRuntime> abc_negative_runtime;
+    std::unique_ptr<engine::modules::CausalDecoderRuntime> semantic_runtime;
+    std::unique_ptr<engine::modules::CausalDecoderRuntime> semantic_negative_runtime;
     std::unique_ptr<PrefixStateGraph> prefix_state_graph;
 };
 
-Yue2ArRuntime::Yue2ArRuntime(
+Yue2ARRuntime::Yue2ARRuntime(
     core::ExecutionContext & execution,
     std::shared_ptr<const Yue2Assets> assets,
     assets::TensorStorageType weight_type,
     size_t weight_context_bytes,
     size_t prefill_graph_arena_bytes,
-    size_t decode_graph_arena_bytes)
+    size_t decode_graph_arena_bytes,
+    bool packed_projections,
+    int64_t kv_cache_alignment)
     : impl_(std::make_unique<Impl>(
           execution,
           std::move(assets),
           weight_type,
           weight_context_bytes,
           prefill_graph_arena_bytes,
-          decode_graph_arena_bytes)) {}
+          decode_graph_arena_bytes,
+          packed_projections,
+          kv_cache_alignment)) {}
 
-Yue2ArRuntime::~Yue2ArRuntime() = default;
+Yue2ARRuntime::~Yue2ARRuntime() = default;
 
-std::vector<int32_t> Yue2ArRuntime::generate(
+std::vector<int32_t> Yue2ARRuntime::generate(
     const std::vector<int32_t> & prefix,
-    const Yue2ArSamplingWindow & window,
-    uint64_t seed) {
-    return impl_->generate(prefix, window, seed);
+    const Yue2ARSamplingWindow & window,
+    uint64_t seed,
+    const std::vector<int32_t> & forced) {
+    return impl_->generate(prefix, window, seed, forced);
 }
 
-std::vector<int32_t> Yue2ArRuntime::generate_cfg(
+std::vector<int32_t> Yue2ARRuntime::generate_cfg(
     const std::vector<int32_t> & positive_prefix,
     const std::vector<int32_t> & negative_prefix,
-    const Yue2ArSamplingWindow & window,
+    const Yue2ARSamplingWindow & window,
     float guidance_scale,
-    uint64_t seed) {
-    return impl_->generate_cfg(positive_prefix, negative_prefix, window, guidance_scale, seed);
+    uint64_t seed,
+    const std::vector<int32_t> & forced) {
+    return impl_->generate_cfg(positive_prefix, negative_prefix, window, guidance_scale, seed, forced);
 }
 
-runtime::TransformerKVState Yue2ArRuntime::prefill_state(const std::vector<int32_t> & tokens) {
+runtime::TransformerKVState Yue2ARRuntime::prefill_state(const std::vector<int32_t> & tokens) {
     return impl_->prefill_state(tokens);
 }
 
-Yue2ArDevicePrefixState Yue2ArRuntime::prefill_device_state(const std::vector<int32_t> & tokens) {
+Yue2ARDevicePrefixState Yue2ARRuntime::prefill_device_state(const std::vector<int32_t> & tokens) {
     return impl_->prefill_device_state(tokens);
 }
 
-void Yue2ArRuntime::release_runtime_graphs() {
+void Yue2ARRuntime::release_runtime_graphs() {
     impl_->prefix_state_graph.reset();
     if (impl_->runtime) {
         impl_->runtime->release_runtime_graphs();

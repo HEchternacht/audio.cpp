@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -32,6 +33,10 @@ struct SpecBackedVoiceModelConfig {
         const SessionOptions &,
         std::shared_ptr<const Assets>,
         std::shared_ptr<const engine::model_spec::ModelContract>)> create_session;
+    std::function<ModelResourcePlan(
+        const std::filesystem::path &,
+        const std::unordered_map<std::string, std::string> &)> model_resources;
+    std::function<PackageLoadTarget(const assets::ModelPackage &)> package_load;
 };
 
 inline std::shared_ptr<const engine::model_spec::ModelContract> require_model_contract(std::string family) {
@@ -62,7 +67,33 @@ inline void validate_spec_backed_request_options(
     std::string_view model_name) {
     for (const auto & [key, _] : options) {
         if (contract.request_option_keys.find(key) == contract.request_option_keys.end()) {
-            throw std::runtime_error("unknown " + std::string(model_name) + " request option: " + key);
+            throw std::runtime_error(
+                "unknown " + std::string(model_name) + " request option: " + key +
+                ". The option may be misspelled or require a newer audio.cpp runtime. "
+                "Supported options: https://github.com/0xShug0/audio.cpp/blob/main/model_specs/" +
+                contract.metadata.family + ".json. "
+                "Update audio.cpp: https://github.com/0xShug0/audio.cpp/releases");
+        }
+    }
+}
+
+/// The same check for list-valued options. An overload rather than a second
+/// name: a family that gained a list option should not have to remember to call
+/// something different, and every existing call site keeps working untouched.
+inline void validate_spec_backed_request_options(
+    const std::unordered_map<std::string, std::string> & options,
+    const std::unordered_map<std::string, std::vector<std::string>> & option_arrays,
+    const engine::model_spec::ModelContract & contract,
+    std::string_view model_name) {
+    validate_spec_backed_request_options(options, contract, model_name);
+    for (const auto & [key, _] : option_arrays) {
+        if (contract.request_option_keys.find(key) == contract.request_option_keys.end()) {
+            throw std::runtime_error(
+                "unknown " + std::string(model_name) + " request option: " + key +
+                ". The option may be misspelled or require a newer audio.cpp runtime. "
+                "Supported options: https://github.com/0xShug0/audio.cpp/blob/main/model_specs/" +
+                contract.metadata.family + ".json. "
+                "Update audio.cpp: https://github.com/0xShug0/audio.cpp/releases");
         }
     }
 }
@@ -186,6 +217,10 @@ public:
         }
     }
 
+    PackageLoadTarget resolve_package_load(const assets::ModelPackage & package) const override {
+        return config_.package_load ? config_.package_load(package) : IVoiceModelLoader::resolve_package_load(package);
+    }
+
     ModelInspection inspect(const ModelLoadRequest & request) const override {
         const auto assets = config_.load_assets(request.model_path);
         const auto contract = require_model_contract(config_.family);
@@ -214,6 +249,14 @@ public:
             config_,
             std::move(contract),
             std::move(assets));
+    }
+
+    ModelResourcePlan model_resources(
+        const std::filesystem::path & model_path,
+        const std::unordered_map<std::string, std::string> & session_options) const override {
+        return config_.model_resources
+            ? config_.model_resources(model_path, session_options)
+            : ModelResourcePlan{};
     }
 
 private:

@@ -41,15 +41,25 @@ path:
 --request-option audio_chunk_overlap_sec=2
 ```
 
-## Options
+## Common Options (use directly)
 
 | Option | Values | Default | Meaning |
 |---|---|---:|---|
 | `--audio` | WAV path | required | Source waveform to super-resolve. |
-| `--request-option num_inference_steps=<n>` | integer > 0 | `50` | DDIM sampler steps. |
-| `--request-option guidance_scale=<f>` | float | `3.5` | Classifier-free guidance scale. |
-| `--request-option ddim_eta=<f>` | float >= 0 | `1.0` | DDIM eta. |
-| `--request-option audio_chunk_duration_sec=<seconds>` | seconds | `15` | Long-audio chunk size. |
-| `--request-option audio_chunk_overlap_sec=<seconds>` | seconds | `2` | Overlap between long-audio chunks. |
-| `--request-option seed=<n>` | integer, `-1` for random | `42` | Sampler seed. |
-| `--session-option audiosr.weight_type=<type>` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Weight storage override for experiments. |
+
+## Request Options (use with `--request-option`)
+
+| Option | Values | Default | Meaning |
+|---|---|---:|---|
+| `num_inference_steps` | integer > 0 | `50` | DDIM inference steps. The uniform DDIM schedule must produce exactly this many timesteps; not every count is valid (e.g. 51 fails with 1000 diffusion timesteps). |
+| `guidance_scale` | float | `3.5` | Classifier-free guidance scale. Any finite value is accepted. |
+| `ddim_eta` | float >= 0 | `1.0` | DDIM eta; 1.0 matches the official AudioSR default. Must be nonnegative; there is no runtime upper bound. |
+| `audio_chunk_duration_sec` | seconds > 0 | `15` | Long-audio chunk size; must exceed the overlap. |
+| `audio_chunk_overlap_sec` | seconds >= 0 | `2` | Overlap must be smaller than `audio_chunk_duration_sec`, including after rounding to samples. |
+| `seed` | integer <= 2147483647 | `42` | Sampler seed. Omitted or negative values use fixed seed 42, not a random seed; zero is a fixed seed. |
+
+## Session Options (use with `--session-option`)
+
+| Option | Values | Default | Meaning |
+|---|---|---:|---|
+| `audiosr.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Weight storage override for experiments. |

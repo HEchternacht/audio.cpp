@@ -34,10 +34,6 @@ constexpr size_t kWeightContextBytes = 6144ull * 1024ull * 1024ull;
 constexpr size_t kGraphArenaBytes = 512ull * 1024ull * 1024ull;
 constexpr float kRopeTheta = 10000.0F;
 
-// cond, text-uncond, speaker-uncond. The KV cache is sized to this so the
-// three-lane graph never has to broadcast it at sampling time.
-constexpr int64_t kMaxCfgLanes = 3;
-
 // Additive mask value for disallowed keys. -INFINITY would be exact but
 // produces NaN when an entire row is masked, which happens for the
 // speaker-uncond CFG lane; a large finite penalty is the standard ggml
@@ -164,13 +160,13 @@ EchoAdaLnWeights load_adaln(
     return weights;
 }
 
-EchoDitWeights load_dit_weights(
+EchoDiTWeights load_dit_weights(
     const EchoTtsConfig & config,
     core::BackendWeightStore & store,
     const assets::TensorSource & source,
     const std::string & p,
     assets::TensorStorageType storage) {
-    EchoDitWeights w;
+    EchoDiTWeights w;
     const int64_t D = config.model_size;
     const int64_t TD = config.text_model_size;
     const int64_t SD = config.speaker_model_size;
@@ -205,7 +201,7 @@ EchoDitWeights load_dit_weights(
     const int64_t head_dim = config.head_dim();
     for (int64_t i = 0; i < config.num_layers; ++i) {
         const std::string prefix = p + "blocks." + std::to_string(i);
-        EchoDitBlockWeights block;
+        EchoDiTBlockWeights block;
         auto & a = block.attention;
         a.wq = load_linear(store, source, prefix + ".attention.wq", storage, D, D, false);
         a.wk = load_linear(store, source, prefix + ".attention.wk", storage, D, D, false);

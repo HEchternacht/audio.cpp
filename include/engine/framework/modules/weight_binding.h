@@ -20,6 +20,28 @@
 
 namespace engine::modules::binding {
 
+template <typename Store>
+ChannelAffineWeights batch_norm_eval_from_source(
+    Store & store,
+    const assets::TensorSource & source,
+    const std::string & prefix,
+    int64_t channels,
+    float eps,
+    assets::TensorStorageType storage_type = assets::TensorStorageType::F32) {
+    const auto gamma = source.require_f32(prefix + ".weight", {channels});
+    const auto beta = source.require_f32(prefix + ".bias", {channels});
+    const auto mean = source.require_f32(prefix + ".running_mean", {channels});
+    const auto variance = source.require_f32(prefix + ".running_var", {channels});
+    std::vector<float> scale(static_cast<size_t>(channels)), bias(static_cast<size_t>(channels));
+    for (size_t i = 0; i < scale.size(); ++i) {
+        scale[i] = gamma[i] / std::sqrt(variance[i] + eps);
+        bias[i] = beta[i] - mean[i] * scale[i];
+    }
+    const auto shape = core::TensorShape::from_dims({channels});
+    return {store.make_from_f32(shape, storage_type, std::move(scale)),
+        store.make_from_f32(shape, storage_type, std::move(bias))};
+}
+
 inline LinearConfig linear_config(
     int64_t in_features,
     int64_t out_features,
@@ -532,6 +554,30 @@ Conv2dWeights conv2d_from_source(
 }
 
 template <typename Store>
+Conv3dWeights conv3d_from_source(
+    Store & store,
+    const assets::TensorSource & source,
+    const std::string & prefix,
+    assets::TensorStorageType storage_type,
+    int64_t out_channels,
+    int64_t in_channels,
+    int64_t kernel_depth,
+    int64_t kernel_height,
+    int64_t kernel_width,
+    bool use_bias) {
+    Conv3dWeights weights;
+    weights.weight = store.load_tensor(
+        source,
+        prefix + ".weight",
+        storage_type,
+        {out_channels * in_channels, kernel_depth, kernel_height, kernel_width});
+    if (use_bias) {
+        weights.bias = store.load_f32_tensor(source, prefix + ".bias", {out_channels});
+    }
+    return weights;
+}
+
+template <typename Store>
 DepthwiseConv1dWeights depthwise_conv1d_from_source(
     Store & store,
     const assets::TensorSource & source,
@@ -713,11 +759,29 @@ ConvTranspose1dWeights conv_transpose1d_from_named_source(
     const assets::TensorSource & source,
     const std::string & weight_name,
     const std::optional<std::string> & bias_name,
-    assets::TensorStorageType storage_type) {
+    assets::TensorStorageType storage_type,
+    bool prepack_col2im = false) {
     ConvTranspose1dWeights weights;
     weights.weight = tensor_from_named_source(store, source, weight_name, storage_type);
     if (bias_name.has_value()) {
         weights.bias = f32_tensor_from_named_source(store, source, *bias_name);
+    }
+    if (prepack_col2im) {
+        core::validate_rank_between(weights.weight, 3, 3, "conv_transpose1d weight");
+        const auto & shape = weights.weight.shape;
+        const int64_t inputs = shape.dims[0], outputs = shape.dims[1], kernel = shape.dims[2];
+        const auto values = assets::tensor_data_to_f32(weight_name,
+            source.require_tensor(weight_name, storage_type, {inputs, outputs, kernel}));
+        std::vector<float> matrix(values.size());
+        for (int64_t output = 0; output < outputs; ++output) {
+            for (int64_t tap = 0; tap < kernel; ++tap) {
+                for (int64_t input = 0; input < inputs; ++input) {
+                    matrix[static_cast<size_t>((output * kernel + tap) * inputs + input)] =
+                        values[static_cast<size_t>((input * outputs + output) * kernel + tap)];
+                }
+            }
+        }
+        weights.col2im_matrix = store.make_f32(core::TensorShape::from_dims({outputs * kernel, inputs}), std::move(matrix));
     }
     return weights;
 }

@@ -1,7 +1,8 @@
 #include "engine/framework/runtime/registry.h"
 
+#include "engine/framework/core/load_progress.h"
 #include "engine/framework/debug/trace.h"
-#include "engine/framework/audio/utility_api.h"
+#include "engine/framework/audio/utilities/utility_api.h"
 #include "engine/framework/model_spec/package.h"
 #include "engine/framework/io/config.h"
 #include "engine/framework/io/filesystem.h"
@@ -12,7 +13,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <stdexcept>
+#include <system_error>
 
 namespace engine::runtime {
 
@@ -54,7 +57,30 @@ void log_model_load_trace(const ModelInspection & inspection, const ILoadedVoice
     engine::debug::trace_log_scalar("runtime.model.supports_timestamps", model.capabilities().supports_timestamps);
 }
 
+uint64_t discovered_weight_bytes(const ModelInspection & inspection) {
+    std::error_code ec;
+    uint64_t bytes = 0;
+    for (const auto & weight : inspection.discovered_weights) {
+        const uintmax_t size = std::filesystem::file_size(weight.path, ec);
+        if (!ec) {
+            bytes += static_cast<uint64_t>(size);
+        }
+        ec.clear();
+    }
+    return bytes;
+}
+
 }  // namespace
+
+void finish_model_load_trace() {
+    // Opt-in additions only (--load-progress 1): without the flag this is a
+    // no-op and the log matches the pre-load-progress behavior exactly.
+    if (!engine::core::load_progress_enabled() || !engine::debug::trace_log_enabled()) {
+        return;
+    }
+    engine::debug::trace_log_scalar("runtime.load.phase", std::string_view{"loaded"});
+    engine::core::end_model_load();
+}
 
 void ModelRegistry::register_loader(std::shared_ptr<IVoiceModelLoader> loader) {
     if (loader == nullptr) {
@@ -133,9 +159,27 @@ std::unique_ptr<ILoadedVoiceModel> ModelRegistry::load(const ModelLoadRequest & 
     if (loader == nullptr) {
         throw std::runtime_error("no registered model loader can load: " + request.model_path.string());
     }
-    const auto inspection = engine::debug::trace_log_enabled()
-        ? std::optional<ModelInspection>(loader->inspect(request))
-        : std::nullopt;
+    // Phase brackets + the uploaded-bytes curve give trace-log consumers a
+    // continuous load progress (llama.cpp-style). Opt-in via --load-progress
+    // 1 so the log for existing downstream pipelines stays byte-identical:
+    // the runtime.model.* inspection trace below predates it and keeps its
+    // original trace-log gating. The curve STARTS here and is closed by
+    // finish_model_load_trace() once the host has built its task session:
+    // the actual weight stores upload during session construction, not
+    // inside the registry load.
+    const bool log_traced = engine::debug::trace_log_enabled();
+    const bool progress = engine::core::load_progress_enabled();
+    std::optional<ModelInspection> inspection;
+    if (log_traced) {
+        if (progress) {
+            engine::debug::trace_log_scalar("runtime.load.phase", std::string_view{"inspect"});
+        }
+        inspection = loader->inspect(request);
+        if (progress) {
+            engine::core::begin_model_load(discovered_weight_bytes(*inspection));
+            engine::debug::trace_log_scalar("runtime.load.phase", std::string_view{"load"});
+        }
+    }
     auto model = loader->load(request);
     if (inspection.has_value()) {
         log_model_load_trace(*inspection, *model);
@@ -147,6 +191,20 @@ std::unique_ptr<ILoadedVoiceModel> ModelRegistry::load(const std::filesystem::pa
     ModelLoadRequest request;
     request.model_path = model_path;
     return load(request);
+}
+
+ModelResourcePlan ModelRegistry::model_resources(
+    const std::string & family,
+    const std::filesystem::path & model_path,
+    const std::unordered_map<std::string, std::string> & session_options) const {
+    for (const auto & loader : loaders_) {
+        const auto aliases = loader->family_aliases();
+        if (loader->family() == family ||
+            std::find(aliases.begin(), aliases.end(), family) != aliases.end()) {
+            return loader->model_resources(model_path, session_options);
+        }
+    }
+    return {};
 }
 
 void ModelRegistry::validate_request(const ModelLoadRequest & request) const {
@@ -163,10 +221,23 @@ void ModelRegistry::validate_request(const ModelLoadRequest & request) const {
         throw std::runtime_error("unsupported model family hint: " + *request.family_hint);
     }
     if (request.model_spec_override.has_value() &&
+        *request.model_spec_override != "embedded" &&
         !engine::io::is_existing_file(*request.model_spec_override) &&
         !engine::io::is_existing_directory(*request.model_spec_override)) {
         throw std::runtime_error("model spec override path does not exist: " + request.model_spec_override->string());
     }
+}
+
+PackageLoadTarget ModelRegistry::resolve_package_load(
+    const std::string & family, const assets::ModelPackage & package) const {
+    ModelLoadRequest request;
+    request.model_path = package.root;
+    request.family_hint = family;
+    const auto * loader = find_loader(request);
+    if (!loader) {
+        throw std::runtime_error("unsupported model family hint: " + family);
+    }
+    return loader->resolve_package_load(package);
 }
 
 const IVoiceModelLoader * ModelRegistry::find_loader(const ModelLoadRequest & request) const {
@@ -222,12 +293,20 @@ ModelRegistry make_registry_from_config(
     return registry;
 }
 
-ModelRegistry make_default_registry(const std::optional<std::filesystem::path> & config_path) {
-    const std::vector<std::shared_ptr<IVoiceModelLoader>> available_loaders = {
+namespace {
+
+std::vector<std::shared_ptr<IVoiceModelLoader>> default_loaders() {
+    return {
         engine::models::silero_vad::make_silero_vad_loader(),
         engine::models::marblenet_vad::make_marblenet_vad_loader(),
 #include "model_registry_loaders.inc"
     };
+}
+
+}  // namespace
+
+ModelRegistry make_default_registry(const std::optional<std::filesystem::path> & config_path) {
+    const std::vector<std::shared_ptr<IVoiceModelLoader>> available_loaders = default_loaders();
     if (!config_path.has_value()) {
         ModelRegistry registry;
         for (const auto & loader : available_loaders) {
@@ -240,6 +319,123 @@ ModelRegistry make_default_registry(const std::optional<std::filesystem::path> &
     }
     const auto config = load_registry_config(*config_path);
     return make_registry_from_config(config, available_loaders);
+}
+
+namespace {
+
+bool has_offline_vad(const CapabilitySet & capabilities) {
+    return std::any_of(
+        capabilities.supported_tasks.begin(), capabilities.supported_tasks.end(), [](const TaskCapability & task) {
+            return task.task == VoiceTaskKind::Vad &&
+                   std::find(task.modes.begin(), task.modes.end(), RunMode::Offline) != task.modes.end();
+        });
+}
+
+bool same_file(const std::filesystem::path & a, const std::filesystem::path & b) {
+    std::error_code ec_a;
+    std::error_code ec_b;
+    const auto ca = std::filesystem::weakly_canonical(a, ec_a);
+    const auto cb = std::filesystem::weakly_canonical(b, ec_b);
+    return !ec_a && !ec_b && ca == cb;
+}
+
+// True when the loader would read exactly this weight file, not just a package in its folder.
+bool claims_exact_file(const IVoiceModelLoader & loader, const ModelLoadRequest & request) {
+    try {
+        if (!loader.can_load(request)) {
+            return false;
+        }
+        const auto inspection = loader.inspect(request);
+        return std::any_of(
+            inspection.discovered_weights.begin(), inspection.discovered_weights.end(),
+            [&](const NamedAsset & asset) { return same_file(asset.path, request.model_path); });
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+}  // namespace
+
+std::unique_ptr<ILoadedVoiceModel> load_vad_model(const ModelLoadRequest & request) {
+    engine::model_spec::ScopedSpecOverride spec_override(request.model_spec_override, request.model_path);
+    // Internal load for a host session (e.g. ASR chunking): call the loader directly so the
+    // host's load trace and progress bracket are left alone. Only VAD loaders are considered,
+    // so a wrong path never loads a large non-VAD model first.
+    const auto loaders = default_loaders();
+    std::vector<const IVoiceModelLoader *> vad_loaders;
+    const IVoiceModelLoader * silero = nullptr;
+    std::string built;
+    for (const auto & loader : loaders) {
+        bool vad = false;
+        try {
+            vad = has_offline_vad(loader->advertised_capabilities());
+        } catch (const std::exception &) {
+        }
+        if (!vad) {
+            continue;
+        }
+        vad_loaders.push_back(loader.get());
+        built += (built.empty() ? "" : ", ") + loader->family();
+        if (loader->family() == "silero_vad") {
+            silero = loader.get();
+        }
+    }
+
+    const IVoiceModelLoader * selected = nullptr;
+    if (request.family_hint.has_value()) {
+        for (const auto * loader : vad_loaders) {
+            const auto aliases = loader->family_aliases();
+            if (loader->family() == *request.family_hint ||
+                std::find(aliases.begin(), aliases.end(), *request.family_hint) != aliases.end()) {
+                selected = loader;
+                break;
+            }
+        }
+        if (selected == nullptr) {
+            throw std::runtime_error(
+                "VAD family '" + *request.family_hint + "' is not built into this binary (built VAD families: " +
+                built + ")");
+        }
+        return selected->load(request);
+    }
+
+    const bool is_file = engine::io::is_existing_file(request.model_path);
+    if (is_file) {
+        // A weight file: prefer the loader that uses exactly this file. Package loaders resolve a
+        // file to its folder, so a different package next to the file must not claim it.
+        for (const auto * loader : vad_loaders) {
+            if (claims_exact_file(*loader, request)) {
+                return loader->load(request);
+            }
+        }
+    } else {
+        for (const auto * loader : vad_loaders) {
+            if (loader->can_load(request)) {
+                return loader->load(request);
+            }
+        }
+    }
+
+    // Unclaimed path: load it as Silero, as the Silero-only loader did before (e.g. Silero
+    // weights under another file name). Then try any folder-level VAD package for a file.
+    std::string silero_error = "silero_vad is not built into this binary";
+    if (silero != nullptr) {
+        try {
+            return silero->load(request);
+        } catch (const std::exception & error) {
+            silero_error = error.what();
+        }
+    }
+    if (is_file) {
+        for (const auto * loader : vad_loaders) {
+            if (loader != silero && loader->can_load(request)) {
+                return loader->load(request);
+            }
+        }
+    }
+    throw std::runtime_error(
+        "no VAD model built into this binary can load " + request.model_path.string() +
+        " (built VAD families: " + built + "; loading it as Silero VAD failed: " + silero_error + ")");
 }
 
 }  // namespace engine::runtime

@@ -1,6 +1,23 @@
 import rawCatalog from '../../../configs/models_catalog.json';
 import rawParams from '../../../configs/model_params.json';
 import type { CatalogEntry, InstallPackageChoice, ParamSpec } from './types';
+import type { ModelPackageSize } from './api';
+
+// Static paths are display/install placeholders. Managed loads use the server's
+// model-local resolution, including both option scopes.
+export function withPackageLoadTarget(choice: InstallPackageChoice, row?: ModelPackageSize): InstallPackageChoice {
+  const target = row?.load_target ?? undefined;
+  return { ...choice, path: target?.model_path ?? choice.path,
+    load_target: target, load_target_error: row?.load_target_error ?? undefined,
+    load_options: target?.load_options, session_options: target?.session_options };
+}
+
+export function requirePackageLoadTarget(choice: InstallPackageChoice) {
+  if (!choice.load_target) {
+    throw new Error(choice.load_target_error || `Package load target is not ready: ${choice.label}`);
+  }
+  return choice.load_target;
+}
 
 interface PackageEntry {
   family: string;
@@ -16,9 +33,11 @@ interface PackageEntry {
 
 interface PackageSpec {
   family: string;
+  capabilities?: Record<string, string[]>;
   packages?: Array<Omit<PackageEntry, 'family'>>;
   options?: {
     request?: Array<{ name: string; required?: boolean }>;
+    session?: Array<{ name: string; description?: string; default?: unknown; min?: number; max?: number }>;
   };
   ui?: {
     builtin_voices?: string[];
@@ -39,7 +58,17 @@ const packages: PackageEntry[] = Object.values(specModules).flatMap((spec) =>
 );
 
 const specsByFamily = new Map(Object.values(specModules).map((spec) => [spec.family, spec]));
+export const modelCapabilities = Object.fromEntries(Object.values(specModules).map(spec =>
+  [spec.family, [...new Set(Object.values(spec.capabilities || {}).flat())]])) as Record<string, string[]>;
 const exposeAllGgufPackageFamilies = new Set([
+  'ming3_tts',
+  'ming3_audio',
+  'latentsync',
+  'xtts_v2',
+  'canary_asr',
+  'cohere_asr',
+  'moss_transcribe_diarize',
+  'confucius4_r2t2',
   'audiosr',
   'controlfoley',
   'breeze_tts',
@@ -47,10 +76,14 @@ const exposeAllGgufPackageFamilies = new Set([
   'firered_audio',
   'fireredtts3',
   'irodori_tts',
+  'kitten_tts2',
   'kokoro_tts',
   'meanvc2',
   'midashenglm_gen',
-  'sanotts'
+  'sanotts',
+  'mossformer2',
+  'plapre',
+  'voxtral_tts'
 ]);
 
 const hanCharacters = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
@@ -121,7 +154,7 @@ function relatedExposeAllGgufPackages(entry: CatalogEntry): PackageEntry[] {
   const family = packages.filter((candidate) =>
     candidate.family === entry.family && candidate.format === 'gguf');
   if (!family.length) return [];
-  if (entry.family === 'sanotts') return family;
+  if (entry.family === 'sanotts' || entry.family === 'xtts_v2') return family;
   if (!entry.download_id) return family;
   const exact = family.find((candidate) => candidate.id === entry.download_id);
   if (!exact) return relatedPackages(entry);
@@ -148,6 +181,17 @@ function packageLabel(entry: PackageEntry): string {
     if (entry.id.includes('_kristin_')) return 'Kristin';
     if (entry.id.includes('_vi_')) return 'Vietnamese';
     if (entry.id.includes('_id_')) return 'Indonesian';
+    if (entry.id.includes('_cs_')) return 'Czech';
+    if (entry.id.includes('_de_')) return 'German';
+    if (entry.id.includes('_es_')) return 'Spanish';
+    if (entry.id.includes('_fr_')) return 'French';
+    if (entry.id.includes('_it_')) return 'Italian';
+    if (entry.id.includes('_pt_')) return 'Portuguese (Brazil)';
+    if (entry.id.includes('_ro_')) return 'Romanian';
+    if (entry.id.includes('_ru_')) return 'Russian';
+    if (entry.id.includes('_tr_')) return 'Turkish';
+    if (entry.id.includes('_ne_')) return 'Nepali';
+    if (entry.id.includes('_hi_')) return 'Hindi';
   }
   if (entry.family === 'ace_step') {
     const precision = entry.precision === 'bf16'
@@ -169,6 +213,18 @@ function packageLabel(entry: PackageEntry): string {
     if (entry.id === 'yue2_vae_f32') return 'VAE F32';
     return entry.display_name || 'Yue2 component';
   }
+  if (entry.family === 'auk') {
+    if (entry.id === 'auk_base_f32') return 'Base F32';
+    if (entry.id === 'auk_base_f16') return 'Base F16';
+    if (entry.id === 'auk_base_q8_0') return 'Base Q8_0';
+    if (entry.id === 'auk_flash_f32') return 'AuK-Flash F32';
+    if (entry.id === 'auk_flash_f16') return 'AuK-Flash F16';
+    if (entry.id === 'auk_flash_q8_0') return 'AuK-Flash Q8_0';
+    if (entry.id === 'auk_qwen_bf16') return 'Qwen BF16';
+    if (entry.id === 'auk_qwen_q8_0') return 'Qwen Q8_0';
+    if (entry.id === 'auk_vae_f32') return 'VAE F32';
+    return entry.display_name || 'AuK component';
+  }
   if (entry.format === 'safetensors') return 'Safetensors';
   if (entry.id.includes('int8_dit')) return 'GGUF Q4 ConvRot';
   if (entry.precision === 'q4_k' || entry.precision === 'q4_0') return 'GGUF Q4';
@@ -179,15 +235,8 @@ function packageLabel(entry: PackageEntry): string {
 }
 
 function packageModelPath(entry: PackageEntry): string {
-  let modelFile: string | undefined;
-  if (entry.format === 'gguf' && entry.family === 'minimax_h3') {
-    const entryName = entry.id.includes('int8_dit') ? 'dit_int8.gguf' : 'dit.gguf';
-    modelFile = entry.files?.find((file) => file.toLowerCase().endsWith(`/${entryName}`));
-  } else if (entry.format === 'gguf' && (entry.family === 'minimax_music3' || entry.family === 'yue2')) {
-    return `models/${entry.target_directory}`;
-  } else if (entry.format === 'gguf') {
-    modelFile = entry.files?.find((file) => file.toLowerCase().endsWith('.gguf'));
-  }
+  const modelFile = entry.format === 'gguf'
+    ? entry.files?.find((file) => file.toLowerCase().endsWith('.gguf')) : undefined;
   if (!modelFile) {
     return `models/${entry.target_directory}`;
   }
@@ -197,35 +246,41 @@ function packageModelPath(entry: PackageEntry): string {
   return `models/${entry.target_directory}/${relative}`.replace(/\/+/g, '/');
 }
 
-function packageSessionOptions(entry: PackageEntry): Record<string, string> | undefined {
-  if (entry.family === 'minimax_music3') {
-    if (entry.id === 'minimax_music3_q8_0') {
-      return {
-        'minimax_music3.language_model_gguf': 'language_model_q8_0.gguf',
-        'minimax_music3.rvq_depth_decoder_gguf': 'rvq_depth_decoder_q8_0.gguf',
-        'minimax_music3.flow_transformer_gguf': 'transformer_q8_0.gguf'
-      };
-    }
-    if (entry.id === 'minimax_music3_bf16') {
-      return {
-        'minimax_music3.language_model_gguf': 'language_model_bf16.gguf',
-        'minimax_music3.rvq_depth_decoder_gguf': 'rvq_depth_decoder_bf16.gguf',
-        'minimax_music3.flow_transformer_gguf': 'transformer_bf16.gguf'
-      };
-    }
-    if (entry.id === 'minimax_music3_q4_0') {
-      return {
-        'minimax_music3.language_model_gguf': 'language_model_q4_0.gguf',
-        'minimax_music3.rvq_depth_decoder_gguf': 'rvq_depth_decoder_q8_0.gguf',
-        'minimax_music3.flow_transformer_gguf': 'transformer_q4_0.gguf'
-      };
-    }
-  }
-  return undefined;
-}
-
 function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
+  if (['maya1', 'gigaam_asr', 'samsone', 'sam_audio', 'tone_color_vc', 'moss_ttsd', 'moss_voicegen',
+    'kugelaudio', 'crisperwhisper', 'index_echo', 'audio_flamingo', 'owsm', 'owsm_ctc', 'reuse', 'sidon', 'smart_turn'].includes(entry.family)) {
+    const stem = (entry.download_id || '').replace(/_(?:q8_0|q4_k|bf16|f16|f32|orig)(?:_codec_f16(?:_decode)?)?$/, '');
+    return packages.filter((candidate) => candidate.family === entry.family && candidate.format === 'gguf' &&
+      candidate.id.replace(/_(?:q8_0|q4_k|bf16|f16|f32|orig)(?:_codec_f16(?:_decode)?)?$/, '') === stem)
+      .sort((left, right) => Number(right.id === entry.download_id) - Number(left.id === entry.download_id))
+      .map((candidate) => ({ id: candidate.id, label: packageLabel(candidate), path: packageModelPath(candidate),
+        format: candidate.format, precision: candidate.precision }));
+  }
   const exposesAllGguf = exposeAllGgufPackageFamilies.has(entry.family);
+  if (entry.family === 'auk') {
+    const related = packages.filter((candidate) =>
+      candidate.family === entry.family && candidate.format === 'gguf');
+    const order = new Map([
+      ['auk_base_f32', 0],
+      ['auk_base_f16', 1],
+      ['auk_base_q8_0', 2],
+      ['auk_flash_f32', 3],
+      ['auk_flash_f16', 4],
+      ['auk_flash_q8_0', 5],
+      ['auk_qwen_bf16', 6],
+      ['auk_qwen_q8_0', 7],
+      ['auk_vae_f32', 8]
+    ]);
+    return related
+      .sort((left, right) => (order.get(left.id) ?? 99) - (order.get(right.id) ?? 99))
+      .map((candidate) => ({
+        id: candidate.id,
+        label: packageLabel(candidate),
+        path: packageModelPath(candidate),
+        format: candidate.format,
+        precision: candidate.precision
+      }));
+  }
   if (entry.family === 'yue2') {
     const related = packages.filter((candidate) =>
       candidate.family === entry.family && candidate.format === 'gguf');
@@ -244,8 +299,7 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
         label: packageLabel(candidate),
         path: packageModelPath(candidate),
         format: candidate.format,
-        precision: candidate.precision,
-        session_options: packageSessionOptions(candidate)
+        precision: candidate.precision
       }));
   }
   const related = exposesAllGguf ? relatedExposeAllGgufPackages(entry) : relatedPackages(entry);
@@ -261,8 +315,7 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
         label: packageLabel(candidate),
         path: packageModelPath(candidate),
         format: candidate.format,
-        precision: candidate.precision,
-        session_options: packageSessionOptions(candidate)
+        precision: candidate.precision
       }));
   }
   const q8 = preferredPackage(related.filter((candidate) =>
@@ -284,8 +337,7 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
       label: packageLabel(candidate),
       path: packageModelPath(candidate),
       format: candidate.format,
-      precision: candidate.precision,
-      session_options: packageSessionOptions(candidate)
+      precision: candidate.precision
     }));
 }
 
@@ -310,8 +362,10 @@ export const catalog = (rawCatalog.models as CatalogEntry[]).flatMap((entry) => 
     required_request_options: spec?.options?.request
       ?.filter((option) => option.required === true)
       .map((option) => option.name),
-    builtin_voices: spec?.ui?.builtin_voices,
-    default_voice: spec?.ui?.default_voice
+    // A catalog entry may narrow the family's voices, e.g. one checkpoint of
+    // a family that speaks with a single voice.
+    builtin_voices: entry.builtin_voices ?? spec?.ui?.builtin_voices,
+    default_voice: entry.default_voice ?? spec?.ui?.default_voice
   }];
 });
 
@@ -329,6 +383,20 @@ export const parameterCatalog = Object.fromEntries(
     ])
 ) as Record<string, ParamSpec[]>;
 
+for (const [family, spec] of specsByFamily) {
+  const adapter = spec.options?.session?.find((option) => option.name === 'lora');
+  const strength = spec.options?.session?.find((option) => option.name === 'lora_scale');
+  const controls = parameterCatalog[family] || [];
+  if (!adapter || !strength || controls.some((control) => control.session_option === `${family}.lora`)) continue;
+  parameterCatalog[family] = [...controls,
+    { name: 'lora', group: 'lora', scope: 'session', session_option: `${family}.lora`,
+      type: 'text', label: 'Adapter path', default: '', info: adapter.description },
+    { name: 'lora_scale', group: 'lora', scope: 'session', session_option: `${family}.lora_scale`,
+      type: 'number', label: 'Strength', default: strength.default ?? '',
+      minimum: strength.min, maximum: strength.max, step: 0.1, info: strength.description }
+  ];
+}
+
 export const taskLabels: Record<string, string> = {
   tts: 'Text to speech',
   clon: 'Voice cloning',
@@ -343,5 +411,8 @@ export const taskLabels: Record<string, string> = {
   diar: 'Speaker diarization',
   align: 'Forced alignment',
   vdes: 'Voice design',
-  spk: 'Speaker analysis'
+  spk: 'Speaker analysis',
+  turn: 'Turn detection',
+  wake: 'Wake-word detection',
+  cls: 'Audio classification'
 };

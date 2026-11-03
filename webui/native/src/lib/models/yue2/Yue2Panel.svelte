@@ -1,18 +1,23 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
-  import { loadModel, models, runTask, unloadModel, uploadFile } from '$lib/api';
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { jsonRequest, loadModel, models, runTask, unloadModel, uploadFile } from '$lib/api';
   import MediaPreview from '$lib/MediaPreview.svelte';
+  import LoraGroup from '$lib/LoraGroup.svelte';
   import type { Translator } from '$lib/i18n';
-  import type { CatalogEntry, LoadedModel, ParamSpec, ServerHealth } from '$lib/types';
+  import type { CatalogEntry, LoadedModel, PackageLoadTarget, ParamSpec, ServerHealth } from '$lib/types';
 
   export let lyrics = '';
   export let seed = 1234;
+  export let loraUploading = false;
+  export let busy = false;
   export let paramSpecs: ParamSpec[] = [];
   export let advancedValues: Record<string, unknown> = {};
   export let catalogEntries: CatalogEntry[] = [];
   export let loadedModels: LoadedModel[] = [];
   export let server: ServerHealth | null = null;
   export let modelPathFor: (entry: CatalogEntry) => string = (entry) => entry.path;
+  export let loadTargetFor: (entry: CatalogEntry) => Promise<PackageLoadTarget | undefined>;
+  export let loadOptionsFor: (entry: CatalogEntry) => Record<string, string> = entry => entry.load_options || {};
   export let sessionOptionsFor: (entry: CatalogEntry) => Record<string, string> = (entry) => entry.session_options || {};
   export let refreshModels: () => Promise<void> = async () => {};
   export let log: (message: string) => void = () => {};
@@ -23,7 +28,7 @@
   export let setParameterValue: (spec: ParamSpec, value: unknown) => void = () => {};
 
   const componentParamNames = ['main_gguf', 'vae_gguf'];
-  const coreParamNames = ['style', 'cot', 'cfg_scale', 'num_inference_steps'];
+  const coreParamNames = ['style', 'cot', 'guidance_scale', 'num_inference_steps'];
   const abcParamNames = ['abc', 'abc_file'];
   const semanticParamNames = [
     'semantic_temperature',
@@ -45,6 +50,44 @@
   ];
 
   let coverAudioFile: File | null = null;
+  let loraInput: HTMLInputElement | null = null;
+  let narLoraInput: HTMLInputElement | null = null;
+  let loraError = '';
+  let narLoraError = '';
+  let loraUpload: AbortController | null = null;
+  onDestroy(() => loraUpload?.abort());
+
+  // One uploader for both adapters: the two branches take the same kind of file and differ only in
+  // which option receives the resulting server path.
+  async function selectLora(file: File | null, branch: 'ar' | 'nar') {
+    if (!file) return;
+    const fail = (message: string) => {
+      if (branch === 'ar') loraError = message;
+      else narLoraError = message;
+    };
+    loraError = '';
+    narLoraError = '';
+    if (!file.name.toLowerCase().endsWith('.safetensors')) {
+      fail(`Select an unfused ${branch.toUpperCase()} .safetensors adapter.`);
+      return;
+    }
+    loraUploading = true;
+    loraUpload = new AbortController();
+    try {
+      const path = await uploadFile(file, loraUpload.signal);
+      setNamedParameter(branch === 'ar' ? 'ar_lora' : 'nar_lora', path);
+      log(`YuE2 ${branch.toUpperCase()} LoRA selected: ${file.name}`);
+    } catch (error) {
+      if (!loraUpload.signal.aborted) {
+        fail(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      loraUploading = false;
+      loraUpload = null;
+      if (loraInput) loraInput.value = '';
+      if (narLoraInput) narLoraInput.value = '';
+    }
+  }
   let coverAudioInput: HTMLInputElement | null = null;
   let coverRunning = false;
   const unloadSettingKey = 'audiocpp.ui.yue2.unloadSheetSageAfterConversion';
@@ -107,15 +150,19 @@
     const resident = current.find((model) => model.id === entry.id && model.loaded);
     if (resident) return;
     if (!server?.ui_management) {
-      throw new Error('SheetSage2 is not loaded. Start the server with UI management or add SheetSage2 to server config.');
+      if (!current.some((model) => model.id === entry.id)) {
+        throw new Error('SheetSage2 is not registered. Add SheetSage2 to server config.');
+      }
+      return;
     }
+    const target = await loadTargetFor(entry);
     await loadModel({
       id: entry.id,
-      path: modelPathFor(entry),
-      family: entry.family,
+      path: target?.model_path ?? modelPathFor(entry),
+      family: target?.family ?? entry.family,
       task: entry.task,
       mode: entry.mode || 'offline',
-      load_options: entry.load_options || {},
+      load_options: loadOptionsFor(entry),
       session_options: sessionOptionsFor(entry)
     });
   }
@@ -125,7 +172,7 @@
     coverRunning = true;
     coverError = '';
     coverStatus = 'Preparing SheetSage2 cover score transcription...';
-    const shouldUnload = unloadAfterConversion && server?.ui_management === true;
+    const shouldUnload = unloadAfterConversion;
     let cleanupModelId: string | null = null;
     try {
       const entry = sheetSageModel();
@@ -158,7 +205,14 @@
     } finally {
       if (shouldUnload && cleanupModelId) {
         try {
-          await unloadModel(cleanupModelId);
+          if (server?.ui_management) {
+            await unloadModel(cleanupModelId);
+          } else {
+            await jsonRequest('/v1/tasks/unload_models', {
+              method: 'POST',
+              body: JSON.stringify({ model_ids: [cleanupModelId] })
+            });
+          }
           log('SheetSage2 unloaded after cover transcription.');
         } catch (error) {
           const message = `SheetSage2 unload failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -232,8 +286,8 @@
 
 <div class="model-form yue2-form">
   <div class="yue2-field wide">
-    <label for="lyrics">{tr('request.lyrics')} <span>{tr('voice.required')}</span></label>
-    <textarea id="lyrics" rows="5" bind:value={lyrics} required aria-required="true"
+    <label for="lyrics">{tr('request.lyrics')} <span>{tr('request.optional')}</span></label>
+    <textarea id="lyrics" rows="5" bind:value={lyrics}
       placeholder="[Verse]&#10;...&#10;[Chorus]&#10;..."></textarea>
   </div>
 
@@ -253,6 +307,80 @@
       </div>
     {/each}
   </div>
+
+  {#if specByName('ar_lora') || specByName('nar_lora')}
+  <LoraGroup selected={Number(Boolean(advancedValues.ar_lora)) + Number(Boolean(advancedValues.nar_lora))}>
+  {#if specByName('ar_lora')}
+    <div class="lora-fields">
+      <div class="yue2-field">
+        <label for="param-ar_lora">AR LoRA adapter</label>
+        <input id="param-ar_lora" type="text" placeholder="Server path (.safetensors)"
+          disabled={busy || loraUploading}
+          value={String(advancedValues.ar_lora ?? '')}
+          on:input={(event) => setNamedParameter('ar_lora', event.currentTarget.value.trim())} />
+        <input id="yue2-ar-lora-file" class="file file-native" type="file" accept=".safetensors"
+          bind:this={loraInput} disabled={busy || loraUploading}
+          on:change={(event) => selectLora(event.currentTarget.files?.[0] || null, 'ar')} />
+        <div class="media-actions">
+          <button type="button" disabled={busy || loraUploading}
+            on:click={() => loraInput?.click()}>{loraUploading ? 'Uploading...' : 'Choose AR LoRA'}</button>
+          <button type="button" disabled={busy || loraUploading || !advancedValues.ar_lora}
+            on:click={() => { setNamedParameter('ar_lora', ''); loraError = ''; }}>Clear</button>
+        </div>
+        <small>LoRA requirements vary. Read the original adapter's documentation for usage instructions.</small>
+        {#if loraError}<span class="yue2-error" role="alert">{loraError}</span>{/if}
+      </div>
+      <div class="yue2-field">
+        <label for="param-ar_lora_scale">AR LoRA strength</label>
+        <input id="param-ar_lora_scale" type="number" step="0.1"
+          disabled={busy || loraUploading || !advancedValues.ar_lora}
+          value={Number(advancedValues.ar_lora_scale ?? 1)}
+          on:change={(event) => {
+            if (Number.isFinite(event.currentTarget.valueAsNumber)) {
+              setNamedParameter('ar_lora_scale', event.currentTarget.valueAsNumber);
+            }
+          }} />
+      </div>
+    </div>
+  {/if}
+
+  {#if specByName('nar_lora')}
+    <div class="lora-fields">
+      <div class="yue2-field">
+        <label for="param-nar_lora">NAR LoRA adapter</label>
+        <input id="param-nar_lora" type="text" placeholder="Server path (.safetensors)"
+          disabled={busy || loraUploading}
+          value={String(advancedValues.nar_lora ?? '')}
+          on:input={(event) => setNamedParameter('nar_lora', event.currentTarget.value.trim())} />
+        <input id="yue2-nar-lora-file" class="file file-native" type="file" accept=".safetensors"
+          bind:this={narLoraInput} disabled={busy || loraUploading}
+          on:change={(event) => selectLora(event.currentTarget.files?.[0] || null, 'nar')} />
+        <div class="media-actions">
+          <button type="button" disabled={busy || loraUploading}
+            on:click={() => narLoraInput?.click()}>{loraUploading ? 'Uploading...' : 'Choose NAR LoRA'}</button>
+          <button type="button" disabled={busy || loraUploading || !advancedValues.nar_lora}
+            on:click={() => { setNamedParameter('nar_lora', ''); narLoraError = ''; }}>Clear</button>
+        </div>
+        {#if narLoraError}<span class="yue2-error" role="alert">{narLoraError}</span>{/if}
+        <small>Unfused NAR adapter for acoustic detail; relative paths resolve against the model root. Reload the model after changing this value.</small>
+      </div>
+      <div class="yue2-field">
+        <label for="param-nar_lora_scale">NAR LoRA strength</label>
+        <input id="param-nar_lora_scale" type="number" step="0.1"
+          disabled={busy || !advancedValues.nar_lora}
+          value={Number(advancedValues.nar_lora_scale ?? 1)}
+          on:change={(event) => {
+            if (Number.isFinite(event.currentTarget.valueAsNumber)) {
+              setNamedParameter('nar_lora_scale', event.currentTarget.valueAsNumber);
+            }
+          }} />
+      </div>
+    </div>
+    <small>Scales the LoRA deltas only; any full vae2llm/llm2vae projection replacement in the adapter stays at full strength.</small>
+  {/if}
+
+  </LoraGroup>
+  {/if}
 
   <div class="yue2-grid yue2-grid-core">
     {#each coreSpecs as spec}
@@ -296,11 +424,10 @@
             {coverRunning ? 'Transcribing...' : 'Extract ABC'}
           </button>
         </div>
-        <label class="yue2-unload-toggle"
-          title={server?.ui_management ? undefined : 'Requires server UI model management'}>
+        <label class="yue2-unload-toggle">
           <input type="checkbox" role="switch"
-            checked={unloadAfterConversion && server?.ui_management === true}
-            disabled={coverRunning || !server?.ui_management}
+            checked={unloadAfterConversion}
+            disabled={coverRunning}
             on:change={(event) => {
               unloadAfterConversion = event.currentTarget.checked;
               localStorage.setItem(unloadSettingKey, String(unloadAfterConversion));

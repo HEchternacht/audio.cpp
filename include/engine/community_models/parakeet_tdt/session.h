@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/framework/runtime/streaming_asr_session.h"
+
 #include "engine/framework/model_spec/metadata.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/community_models/parakeet_tdt/assets.h"
@@ -13,10 +15,13 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+
 #include <unordered_map>
 #include <vector>
 
 namespace engine::community_models::parakeet_tdt {
+
+class BarkStreamingFrontend;
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_parakeet_tdt_loader();
 
@@ -46,8 +51,8 @@ protected:
     engine::assets::TensorStorageType conv_weight_storage_type_ = engine::assets::TensorStorageType::Native;
     bool encoder_flash_attention_ = false;
     ParakeetFrontend frontend_;
-    std::unique_ptr<ParakeetEncoderRuntime> encoder_;
-    std::unique_ptr<ParakeetDecoderRuntime> decoder_;
+    std::unique_ptr<ParakeetFastConformerEncoderRuntime> encoder_;
+    std::unique_ptr<ParakeetTDTDecoderRuntime> decoder_;
 };
 
 class ParakeetTDTOfflineSession final
@@ -88,27 +93,27 @@ private:
 
 class ParakeetTDTStreamingSession final
     : public ParakeetTDTSessionBase
-    , public runtime::IStreamingVoiceTaskSession {
+    , public runtime::StreamingAsrSessionBase {
 public:
     ParakeetTDTStreamingSession(
         runtime::TaskSpec task,
         runtime::SessionOptions options,
         std::shared_ptr<const ParakeetTDTAssets> assets,
         std::shared_ptr<const engine::model_spec::ModelContract> contract);
+    ~ParakeetTDTStreamingSession() override;
 
     std::string family() const override;
     runtime::VoiceTaskKind task_kind() const override;
     runtime::RunMode run_mode() const override;
     void prepare(const runtime::SessionPreparationRequest & request) override;
     runtime::StreamingPolicy streaming_policy() const override;
-    void start_stream(const runtime::TaskRequest & request) override;
-    void set_stream_event_sink(runtime::StreamEventCallback sink) override;
-    void reset() override;
-    runtime::StreamEvent process_audio_chunk(const runtime::AudioChunk & chunk) override;
-    runtime::TaskResult finalize() override;
 
 private:
-    runtime::StreamEvent process_ready_windows(bool flush_tail);
+    void begin_stream(const runtime::TaskRequest & request) override;
+    void reset_stream_state() override;
+    void consume_audio(const runtime::AudioChunk & chunk) override;
+    void complete_stream(runtime::TaskResult & result) override;
+    ParakeetDecodedText process_ready_windows(bool flush_tail);
     bool process_center_window(int64_t center_end_sample, bool flush_tail);
     ParakeetDecodedText merged_decode() const;
 
@@ -120,13 +125,11 @@ private:
     int64_t buffer_start_sample_ = 0;
     int64_t received_samples_ = 0;
     runtime::AudioBuffer streaming_audio_;
+    std::unique_ptr<BarkStreamingFrontend> bark_frontend_;
     ParakeetDecodeOptions streaming_decode_options_;
     std::vector<int32_t> token_ids_;
     std::vector<int32_t> token_frame_indices_;
     std::vector<int32_t> token_durations_;
-    runtime::StreamEventCallback stream_event_sink_;
-    bool stream_started_ = false;
-    bool finalized_ = false;
 };
 
 }  // namespace engine::community_models::parakeet_tdt

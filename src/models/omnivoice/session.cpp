@@ -2,7 +2,9 @@
 
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/options.h"
+#include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
+#include "engine/framework/text/utf8.h"
 
 #include <chrono>
 #include <cmath>
@@ -74,6 +76,17 @@ std::string_view perf_mode_name(OmniVoiceGeneratorPerfMode mode) {
 
 using Clock = std::chrono::steady_clock;
 
+std::unordered_map<std::string, std::string> normalize_request_options(
+    std::unordered_map<std::string, std::string> options) {
+    return runtime::apply_option_v1_compatibility(
+        std::move(options),
+        {{"duration", "duration_sec"},
+         {"t_shift", "shift"},
+         {"audio_chunk_duration", "audio_chunk_duration_sec"},
+         {"audio_chunk_threshold", "audio_chunk_threshold_sec"}},
+        "OmniVoice", "request");
+}
+
 OmniVoiceGenerationOptions generation_options_from_options(const std::unordered_map<std::string, std::string> & options_map) {
     OmniVoiceGenerationOptions options;
     if (const auto seed = runtime::parse_u32_option(options_map, {"seed"})) {
@@ -84,8 +97,8 @@ OmniVoiceGenerationOptions generation_options_from_options(const std::unordered_
     options.guidance_scale = runtime::parse_float_option(options_map, {"guidance_scale"})
         .value_or(options.guidance_scale);
     options.speed = runtime::parse_float_option(options_map, {"speed"}).value_or(options.speed);
-    options.duration_seconds = runtime::parse_float_option(options_map, {"duration"});
-    options.t_shift = runtime::parse_float_option(options_map, {"t_shift"}).value_or(options.t_shift);
+    options.duration_seconds = runtime::parse_float_option(options_map, {"duration_sec"});
+    options.t_shift = runtime::parse_float_option(options_map, {"shift"}).value_or(options.t_shift);
     if (const auto value = runtime::find_option(options_map, {"denoise"})) {
         options.denoise = runtime::parse_bool_option(*value, "denoise");
     }
@@ -109,11 +122,11 @@ OmniVoiceGenerationOptions generation_options_from_options(const std::unordered_
         .value_or(options.class_temperature);
     options.audio_chunk_duration_seconds = runtime::parse_float_option(
         options_map,
-        {"audio_chunk_duration"})
+        {"audio_chunk_duration_sec"})
         .value_or(options.audio_chunk_duration_seconds);
     options.audio_chunk_threshold_seconds = runtime::parse_float_option(
         options_map,
-        {"audio_chunk_threshold"})
+        {"audio_chunk_threshold_sec"})
         .value_or(options.audio_chunk_threshold_seconds);
     options.text_chunk_size = engine::text::parse_text_chunk_size_override(options_map);
     options.text_chunk_mode = engine::text::parse_text_chunk_mode_override(options_map)
@@ -218,6 +231,8 @@ OmniVoiceSession::OmniVoiceSession(
           runtime::parse_size_mb_option(options.options, {"omnivoice.generator_weight_context_mb"}, kDefaultGeneratorWeightContextBytes)),
       audio_tokenizer_weight_storage_type_(
           option_weight_type(options, "omnivoice.audio_tokenizer_weight_type", engine::assets::TensorStorageType::Native)),
+      audio_tokenizer_codebook_weight_storage_type_(
+          option_weight_type(options, "omnivoice.audio_tokenizer_codebook_weight_type", engine::assets::TensorStorageType::F32)),
       generator_weight_storage_type_(
           option_weight_type(
               options,
@@ -231,7 +246,8 @@ OmniVoiceSession::OmniVoiceSession(
           execution_context(),
           audio_tokenizer_graph_arena_bytes_,
           audio_tokenizer_weight_context_bytes_,
-          audio_tokenizer_weight_storage_type_),
+          audio_tokenizer_weight_storage_type_,
+          audio_tokenizer_codebook_weight_storage_type_),
       prompt_builder_(assets_, tokenizer_),
       generator_(
           assets_,
@@ -243,8 +259,10 @@ OmniVoiceSession::OmniVoiceSession(
           mem_saver_,
           generator_perf_mode_) {
     engine::debug::trace_log_scalar("omnivoice.perf_mode", perf_mode_name(generator_perf_mode_));
-    if (task_.task != runtime::VoiceTaskKind::Tts) {
-        throw std::runtime_error("OmniVoice only supports VoiceTaskKind::Tts");
+    if (task_.task != runtime::VoiceTaskKind::Tts &&
+        task_.task != runtime::VoiceTaskKind::VoiceCloning &&
+        task_.task != runtime::VoiceTaskKind::VoiceDesign) {
+        throw std::runtime_error("OmniVoice supports TTS, voice cloning, and voice design");
     }
     if (task_.mode != runtime::RunMode::Offline && task_.mode != runtime::RunMode::Streaming) {
         throw std::runtime_error("OmniVoice only supports offline and streaming sessions");
@@ -274,7 +292,7 @@ void OmniVoiceSession::prepare(const runtime::SessionPreparationRequest & reques
     if (request.voice.has_value() && request.voice->speaker.has_value() && request.voice->speaker->audio.has_value()) {
         session_defaults_.reference_audio = *request.voice->speaker->audio;
     }
-    session_defaults_.options = request.options;
+    session_defaults_.options = normalize_request_options(request.options);
     if (const auto reference_text = request_option(request.options, "reference_text"); reference_text.has_value()) {
         session_defaults_.reference_text = std::move(reference_text);
     }
@@ -407,7 +425,7 @@ runtime::TaskResult OmniVoiceSession::run(const runtime::TaskRequest & request) 
         } else {
             const double avg_tokens_per_char =
                 static_cast<double>(prompt.target_audio_tokens) /
-                static_cast<double>(std::max<size_t>(1, prompt.text.size()));
+                static_cast<double>(std::max<size_t>(1, engine::text::utf8_codepoint_count(prompt.text, "OmniVoice text")));
             text_chunk_size = std::max<int64_t>(
                 1,
                 static_cast<int64_t>(omni_request.generation.audio_chunk_duration_seconds *
@@ -543,6 +561,7 @@ void OmniVoiceSession::start_stream(const runtime::TaskRequest & request) {
         throw std::runtime_error("OmniVoice start_stream requires a streaming session");
     }
     reset();
+    stream_wall_start_ = Clock::now();
     initialize_streaming_request(request);
     stream_started_ = true;
 }
@@ -564,6 +583,10 @@ std::optional<runtime::StreamEvent> OmniVoiceSession::next_stream_event() {
         std::move(chunk_audio),
         {},
     });
+    if (chunk_index == 0) {
+        engine::debug::timing_log_scalar(
+            "omnivoice.session.first_audio_ms", engine::debug::elapsed_ms(stream_wall_start_, Clock::now()));
+    }
     return event;
 }
 
@@ -580,6 +603,7 @@ runtime::TaskResult OmniVoiceSession::finish_stream() {
     runtime::TaskResult task_result;
     const auto result = postprocessor_.finalize(stream_merged_audio_, *stream_request_);
     task_result.audio_output = result.audio;
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(stream_wall_start_, Clock::now()));
     reset();
     return task_result;
 }
@@ -618,6 +642,9 @@ OmniVoiceRequest OmniVoiceSession::make_request(const runtime::TaskRequest & req
         out.language = session_defaults_.text->language;
     }
     const auto merged_options = merged_request_options(request);
+    if (const auto language = runtime::find_option(merged_options, {"language"})) {
+        out.language = *language;
+    }
     out.generation = generation_options_from_options(merged_options);
     out.reference_audio = resolve_reference_audio(request);
     if (const auto reference_text = resolve_reference_text(request); reference_text.has_value()) {
@@ -664,7 +691,7 @@ std::optional<std::string> OmniVoiceSession::resolve_instruct(const runtime::Tas
 
 std::unordered_map<std::string, std::string> OmniVoiceSession::merged_request_options(const runtime::TaskRequest & request) const {
     auto merged = session_defaults_.options;
-    for (const auto & [key, value] : request.options) {
+    for (const auto & [key, value] : normalize_request_options(request.options)) {
         merged[key] = value;
     }
     return merged;
@@ -724,7 +751,7 @@ std::vector<std::string> OmniVoiceSession::plan_text_chunks(
     } else {
         const double avg_tokens_per_char =
             static_cast<double>(prompt.target_audio_tokens) /
-            static_cast<double>(std::max<size_t>(1, prompt.text.size()));
+            static_cast<double>(std::max<size_t>(1, engine::text::utf8_codepoint_count(prompt.text, "OmniVoice text")));
         text_chunk_size = std::max<int64_t>(
             1,
             static_cast<int64_t>(request.generation.audio_chunk_duration_seconds *
@@ -809,7 +836,13 @@ runtime::AudioBuffer OmniVoiceSession::synthesize_stream_chunk(size_t chunk_inde
     }
 
     const auto chunk_prompt = prompt_builder_.build(chunk_request);
+    const auto generate_start = Clock::now();
     auto chunk_tokens = generator_.generate(chunk_prompt, chunk_request.generation);
+    engine::debug::timing_log_scalar("omnivoice.session.generate_ms", engine::debug::elapsed_ms(generate_start, Clock::now()));
+    engine::debug::timing_log_scalar("omnivoice.generator.compute_ms", chunk_tokens.compute_ms);
+    engine::debug::timing_log_scalar("omnivoice.generator.readback_ms", chunk_tokens.readback_ms);
+    engine::debug::timing_log_scalar("omnivoice.generator.scoring_ms", chunk_tokens.scoring_ms);
+    engine::debug::timing_log_scalar("omnivoice.generator.graph.rebuild_ms", generator_.last_stats().rebuild_ms);
     if (mem_saver_) {
         generator_.release_runtime_graphs();
     }
@@ -826,7 +859,9 @@ runtime::AudioBuffer OmniVoiceSession::synthesize_stream_chunk(size_t chunk_inde
         stream_first_chunk_reference_ = std::move(chunk_ref);
         stream_first_chunk_text_ = stream_text_chunks_.front();
     }
+    const auto decode_start = Clock::now();
     auto chunk_audio = audio_tokenizer_.decode_audio_tokens(chunk_tokens);
+    engine::debug::timing_log_scalar("omnivoice.session.decode_ms", engine::debug::elapsed_ms(decode_start, Clock::now()));
     if (mem_saver_) {
         audio_tokenizer_.release_runtime_graphs();
     }

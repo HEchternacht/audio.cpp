@@ -17,7 +17,7 @@ on:
 jobs:
   build:
     name: macOS CPU
-    runs-on: macos-14
+    runs-on: macos-26
 
     env:
       BUILD_DIR: build/ci-macos-cpu
@@ -30,6 +30,9 @@ jobs:
         run: |
           python3 tools/check_loader_catalog_sync.py --self-test
           python3 tools/check_loader_catalog_sync.py
+
+      - name: Check build helper scripts
+        run: ./scripts/check_build_scripts.sh
 
       - name: Configure
         run: |

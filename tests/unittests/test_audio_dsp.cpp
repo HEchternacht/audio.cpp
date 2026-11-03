@@ -1,4 +1,6 @@
 #include "engine/framework/audio/dsp.h"
+#include "engine/framework/audio/probability_segmenter.h"
+#include "engine/framework/audio/resampling.h"
 
 #include <algorithm>
 #include <chrono>
@@ -10,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -289,6 +292,119 @@ void test_stft_istft_round_trip_matches_waveform() {
         "stft_istft_round_trip");
 }
 
+void test_hann_window_modes_and_cache() {
+    using engine::audio::STFTFamily;
+    constexpr long double pi = 3.14159265358979323846264338327950288L;
+    for (const int64_t length : {1, 20, 640, 1764}) {
+        for (const auto family : {STFTFamily::Default, STFTFamily::Kokoro, STFTFamily::PeriodicF32}) {
+            const engine::audio::STFTConfig config{length, 1, length, true,
+                engine::audio::STFTPadMode::Reflect, family};
+            const auto & actual = engine::audio::get_cached_stft_window(config);
+            std::vector<float> expected(length, 1.0f);
+            for (int64_t i = 0; length > 1 && i < length; ++i) {
+                if (family == STFTFamily::PeriodicF32) {
+                    const float step = static_cast<float>(2.0 * static_cast<double>(pi) / length);
+                    expected[i] = 0.5f - 0.5f * std::cos(step * static_cast<float>(i));
+                } else {
+                    const float denominator = static_cast<float>(length - (family == STFTFamily::Default));
+                    expected[i] = 0.5f - 0.5f * std::cos(2.0f * pi * static_cast<float>(i) / denominator);
+                }
+            }
+            require_close(actual, expected, 0.0f, 0.0, "hann_window_mode");
+            if (&actual != &engine::audio::get_cached_stft_window(config)) {
+                throw std::runtime_error("Hann window cache did not reuse its entry");
+            }
+        }
+    }
+}
+
+void test_resample_kernel_cache_eviction() {
+    using engine::audio::resample_kernel_cache_stats;
+    using engine::audio::set_resample_kernel_cache_budget_bytes;
+    std::vector<float> input(2000);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = std::sin(0.05f * static_cast<float>(i));
+    }
+    const auto options = engine::audio::torchaudio_sinc_hann_float32_options();
+    const auto resample = [&](int source_rate, int target_rate) {
+        return engine::audio::resample_mono_torchaudio_sinc_hann(input, source_rate, target_rate, options);
+    };
+    // 16 KiB holds a few of these 24 kernels (93 KiB in all), so the sweep evicts.
+    constexpr size_t kBudget = 16 * 1024;
+    std::vector<int> rates;
+    for (int rate = 17000; rate <= 40000; rate += 1000) {
+        rates.push_back(rate);
+    }
+    set_resample_kernel_cache_budget_bytes(kBudget);
+    std::vector<std::vector<float>> expected;
+    for (const int rate : rates) {
+        expected.push_back(resample(rate, 16000));
+        require(resample_kernel_cache_stats().bytes <= kBudget, "resample kernel cache exceeded its budget");
+    }
+    require(resample_kernel_cache_stats().entries < rates.size(), "resample kernel sweep did not evict");
+    for (size_t i = 0; i < rates.size(); ++i) {
+        require_close(resample(rates[i], 16000), expected[i], 0.0f, 0.0, "resample_after_eviction");
+    }
+
+    // Pairs that reduce to 3:1 build kernels of equal size under distinct keys.
+    set_resample_kernel_cache_budget_bytes(0);
+    set_resample_kernel_cache_budget_bytes(kBudget);
+    resample(24000, 8000);
+    const size_t kernel_bytes = resample_kernel_cache_stats().bytes;
+    set_resample_kernel_cache_budget_bytes(3 * kernel_bytes);
+    resample(48000, 16000);
+    resample(96000, 32000);
+    resample(24000, 8000);
+    resample(12000, 4000);
+    auto stats = resample_kernel_cache_stats();
+    require(stats.entries == 3, "resample kernel cache did not hold three equal kernels");
+    resample(24000, 8000);
+    require(resample_kernel_cache_stats().hits == stats.hits + 1, "recently used resample kernel was evicted");
+    resample(48000, 16000);
+    require(resample_kernel_cache_stats().misses == stats.misses + 1, "least recently used resample kernel was kept");
+
+    set_resample_kernel_cache_budget_bytes(kernel_bytes);
+    stats = resample_kernel_cache_stats();
+    require(stats.entries == 1 && stats.bytes == kernel_bytes, "shrinking the budget did not evict at once");
+    resample(48000, 16000);
+    require(resample_kernel_cache_stats().hits == stats.hits + 1, "shrinking evicted the most recently used kernel");
+
+    set_resample_kernel_cache_budget_bytes(0);
+    for (size_t i = 0; i < rates.size(); ++i) {
+        require_close(resample(rates[i], 16000), expected[i], 0.0f, 0.0, "resample_uncached");
+    }
+    stats = resample_kernel_cache_stats();
+    require(stats.entries == 0 && stats.bytes == 0, "budget 0 cached a resample kernel");
+
+    // Concurrent misses evict entries other threads may still be using.
+    set_resample_kernel_cache_budget_bytes(kBudget);
+    std::vector<std::string> errors(4);
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < errors.size(); ++t) {
+        threads.emplace_back([&, t] {
+            try {
+                for (int pass = 0; pass < 3; ++pass) {
+                    for (size_t i = t; i < rates.size(); i += 2) {
+                        require_close(resample(rates[i], 16000), expected[i], 0.0f, 0.0,
+                                      "resample_concurrent_eviction");
+                    }
+                }
+            } catch (const std::exception & ex) {
+                errors[t] = ex.what();
+            }
+        });
+    }
+    for (auto & thread : threads) {
+        thread.join();
+    }
+    for (const auto & error : errors) {
+        require(error.empty(), error);
+    }
+    require(resample_kernel_cache_stats().bytes <= kBudget, "concurrent resampling exceeded the kernel budget");
+    // The library default, for any later test.
+    set_resample_kernel_cache_budget_bytes(32 * 1024 * 1024);
+}
+
 void test_istft_matches_reference_across_configs_and_variants() {
     const std::vector<engine::audio::STFTConfig> configs{
         engine::audio::STFTConfig{
@@ -352,11 +468,47 @@ void test_istft_matches_reference_across_configs_and_variants() {
     }
 }
 
+void test_probability_segments() {
+    using engine::audio::ProbabilitySegmenter;
+    ProbabilitySegmenter frames({0.5f});
+    require(!frames.push(0.1f, 0, 1), "leading silence");
+    require(!frames.push(0.5f, 1, 2), "inclusive threshold");
+    require(!frames.push(1.0f, 2, 3), "contiguous speech");
+    const auto first = frames.push(0.0f, 3, 4);
+    require(first && first->start == 1 && first->end == 3 && first->confidence == 0.75f,
+            "frame segment and confidence");
+    require(!frames.finish(), "finished segment must not repeat");
+    require(!frames.push(1.0f, 4, 5), "next segment");
+    const auto last = frames.finish();
+    require(last && last->start == 4 && last->end == 5 && last->confidence == 1.0f,
+            "finish resets confidence and boundaries");
+
+    ProbabilitySegmenter windows({0.5f, 3200, 800});
+    require(!windows.push(1.0f, 0, 3200), "positive window");
+    require(!windows.push(0.0f, 1600, 4800), "overlap is not silence duration");
+    require(!windows.push(0.0f, 3200, 6400), "silence shorter than minimum");
+    const auto window = windows.push(0.0f, 4000, 7200);
+    require(window && window->start == 0 && window->end == 3200,
+            "end is last positive window end");
+
+    ProbabilitySegmenter minimum({0.5f, 2, 0});
+    require(!minimum.push(1.0f, 0, 1), "short segment begins");
+    require(!minimum.push(0.0f, 1, 2), "short segment discarded");
+    require(!minimum.push(0.5f, 2, 3), "reuse after discard");
+    require(!minimum.push(0.5f, 3, 4), "minimum duration reached");
+    const auto kept = minimum.finish();
+    require(kept && kept->start == 2 && kept->end == 4 && kept->confidence == 0.5f,
+            "minimum duration is inclusive");
+}
+
 }  // namespace
 
 int main() {
     try {
+        test_probability_segments();
         test_log_mel_matches_reference_pipeline();
+        test_hann_window_modes_and_cache();
+        test_resample_kernel_cache_eviction();
         test_stft_istft_round_trip_matches_waveform();
         test_istft_matches_reference_across_configs_and_variants();
         std::cout << "audio_dsp_test: ok\n";

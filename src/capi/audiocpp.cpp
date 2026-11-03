@@ -1,10 +1,11 @@
 /*
  * C ABI facade over engine::runtime.
  *
- * This file adds no behaviour. It owns three things and nothing else:
+ * This file adds no model behaviour. It handles:
  *   1. translating C types to and from the framework's own types,
  *   2. stopping every exception at the boundary,
  *   3. keeping parent handles alive so callers can free in any order.
+ *   4. locating bundled backend plugins beside the shared library.
  *
  * It deliberately depends only on the framework (the same headers
  * audiocpp_cli uses) and never on app/, so the CLI and the C API stay
@@ -17,6 +18,7 @@
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/module.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/runtime/registry.h"
 #include "engine/framework/runtime/session.h"
@@ -27,12 +29,24 @@
 #include <filesystem>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#ifdef GGML_BACKEND_DL
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
 
 namespace rt = engine::runtime;
 
@@ -41,6 +55,44 @@ namespace {
 thread_local std::string g_last_error;
 
 const char * const kEmptyString = "";
+
+#ifdef GGML_BACKEND_DL
+std::once_flag g_backend_load_once;
+
+void load_library_backends() {
+    std::call_once(g_backend_load_once, [] {
+        std::filesystem::path library_path;
+#ifdef _WIN32
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&g_backend_load_once), &module)) {
+            throw std::runtime_error("Could not locate the audio.cpp DLL");
+        }
+        std::vector<wchar_t> path(512);
+        while (true) {
+            const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+            if (length == 0) {
+                throw std::runtime_error("Could not resolve the audio.cpp DLL path");
+            }
+            if (length < path.size()) {
+                library_path = std::wstring(path.data(), length);
+                break;
+            }
+            path.resize(path.size() * 2);
+        }
+#else
+        Dl_info info{};
+        if (dladdr(&g_backend_load_once, &info) == 0 || info.dli_fname == nullptr) {
+            throw std::runtime_error("Could not locate the audio.cpp shared library");
+        }
+        library_path = info.dli_fname;
+#endif
+        const auto directory = std::filesystem::canonical(library_path).parent_path().u8string();
+        ggml_backend_load_all_from_path(directory.c_str());
+    });
+}
+#endif
 
 /* Every entry point funnels through here: the framework throws, the ABI
  * returns codes. `runtime_status` lets a caller classify its own failures
@@ -55,6 +107,10 @@ audiocpp_status guard(Fn && fn, audiocpp_status runtime_status = AUDIOCPP_ERR_RU
         g_last_error = e.what();
         return AUDIOCPP_ERR_OUT_OF_MEMORY;
     } catch (const std::invalid_argument & e) {
+        g_last_error = e.what();
+        return AUDIOCPP_ERR_INVALID_ARGUMENT;
+    } catch (const rt::InvalidRequestError & e) {
+        /* Caller input such as a malformed option value: not a load or runtime failure. */
         g_last_error = e.what();
         return AUDIOCPP_ERR_INVALID_ARGUMENT;
     } catch (const std::exception & e) {
@@ -79,6 +135,7 @@ engine::core::BackendType parse_backend_type(const std::string & value) {
     if (value == "hip" || value == "rocm") return engine::core::BackendType::Hip;
     if (value == "vulkan") return engine::core::BackendType::Vulkan;
     if (value == "metal") return engine::core::BackendType::Metal;
+    if (value == "webgpu") return engine::core::BackendType::WebGPU;
     if (value == "best") return engine::core::BackendType::BestAvailable;
     throw std::invalid_argument("unsupported backend: " + value);
 }
@@ -309,6 +366,9 @@ audiocpp_status audiocpp_registry_create(const char * config_path, audiocpp_regi
     }
     *out_registry = nullptr;
     return guard([&] {
+#ifdef GGML_BACKEND_DL
+        load_library_backends();
+#endif
         auto handle = std::make_unique<audiocpp_registry>();
         auto config = config_path != nullptr
             ? std::optional<std::filesystem::path>(std::filesystem::path(config_path))
@@ -494,6 +554,14 @@ audiocpp_status audiocpp_session_create(const audiocpp_model * model,
                                         const audiocpp_backend_config * backend_config,
                                         const audiocpp_options * options,
                                         audiocpp_session ** out_session) {
+    return audiocpp_session_create_with_impl(
+        model, task, mode, backend_config, nullptr, options, out_session);
+}
+
+audiocpp_status audiocpp_session_create_with_impl(
+        const audiocpp_model * model, const char * task, const char * mode,
+        const audiocpp_backend_config * backend_config, const char * impl,
+        const audiocpp_options * options, audiocpp_session ** out_session) {
     if (model == nullptr || task == nullptr || mode == nullptr || out_session == nullptr) {
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "model, task, mode and out_session must be non-null");
     }
@@ -512,6 +580,7 @@ audiocpp_status audiocpp_session_create(const audiocpp_model * model,
             session_options.backend.device = backend_config->device;
             session_options.backend.threads = backend_config->threads;
         }
+        session_options.backend.impl = impl ? impl : "";
         session_options.options = option_map(options);
 
         auto handle = std::make_unique<audiocpp_session>();
@@ -638,9 +707,10 @@ audiocpp_status audiocpp_request_set_text(audiocpp_request * request, const char
         if (language != nullptr) transcript.language = language;
         request->request.text_input = std::move(transcript);
         /* audiocpp_cli's --language sets BOTH the transcript language and
-         * options["language"] (app/cli/request.cpp:336), and some families read
-         * only the latter. Mirroring that is what keeps this API's answers
-         * identical to the CLI's. A later audiocpp_request_set_option wins. */
+         * options["language"] (build_request_from_cli in app/cli/request.cpp),
+         * and some families read only the latter. Mirroring that is what keeps
+         * this API's answers identical to the CLI's. A later
+         * audiocpp_request_set_option wins. */
         if (language != nullptr && *language != '\0') {
             request->request.options["language"] = language;
         }
@@ -826,6 +896,34 @@ audiocpp_status audiocpp_request_set_option(audiocpp_request * request, const ch
     }
     return guard([&] {
         request->request.options[key] = value;
+        return AUDIOCPP_OK;
+    });
+}
+
+audiocpp_status audiocpp_request_set_option_array(audiocpp_request * request,
+                                                  const char * key,
+                                                  const char * const * values,
+                                                  size_t count) {
+    if (request == nullptr || key == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "request and key must be non-null");
+    }
+    if (values == nullptr && count != 0) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "values must be non-null when count is not 0");
+    }
+    for (size_t i = 0; i < count; ++i) {
+        // Checked before anything is written, so a bad element cannot leave the
+        // option half-assigned.
+        if (values[i] == nullptr) {
+            return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "option array values must be non-null");
+        }
+    }
+    return guard([&] {
+        std::vector<std::string> copied;
+        copied.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            copied.emplace_back(values[i]);
+        }
+        request->request.option_arrays[key] = std::move(copied);
         return AUDIOCPP_OK;
     });
 }

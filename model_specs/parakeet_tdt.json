@@ -55,6 +55,12 @@
   "options": {
     "request": [
       {
+        "name": "return_timestamps",
+        "type": "bool",
+        "description": "Accepted for CLI --words-out compatibility. Word timestamps are always returned, including when false or omitted.",
+        "required": false
+      },
+      {
         "name": "max_tokens",
         "type": "int",
         "description": "Maximum TDT generated tokens; 0 or omitted uses the model-derived limit.",
@@ -72,7 +78,7 @@
       {
         "name": "audio_chunk_mode",
         "type": "enum",
-        "description": "Offline audio chunking mode. vad uses Silero VAD to skip silence; auto keeps Parakeet's existing offline_mode behavior.",
+        "description": "Offline audio chunking mode. fixed selects overlapping long-form windows regardless of offline_mode; vad uses the configured VAD model (Silero by default) to skip silence; auto follows offline_mode. Offline input is downmixed and resampled as needed.",
         "values": [
           "auto",
           "fixed",
@@ -85,9 +91,23 @@
       {
         "name": "audio_chunk_duration_sec",
         "type": "float",
-        "description": "Request-level chunk duration in seconds for fixed or VAD offline chunking. Falls back to the session chunk duration when omitted.",
+        "description": "VAD maximum chunk duration; omitted inherits the session duration. Fixed/long_form windows use the session setting, not this request override.",
         "required": false,
-        "min": 0.001,
+        "min": 0.001
+      },
+      {
+        "name": "hotwords",
+        "type": "string",
+        "description": "Phonon-2 and Underdog Bark 3.0/Pro/Plus: optional native vocabulary bias, comma-separated or a JSON array of strings / word-spoken objects. Up to 25 terms; an explicit empty list disables prompt biasing.",
+        "required": false
+      },
+      {
+        "name": "hotwords_score",
+        "type": "float",
+        "description": "Phonon-2/Bark native matching-piece logit bonus; duration scores and blank are not biased.",
+        "required": false,
+        "min": 0,
+        "max": 100,
         "default": 2.0
       }
     ],
@@ -150,26 +170,26 @@
       {
         "name": "audio_chunk_duration_sec",
         "type": "float",
-        "description": "Center-region duration for buffered streaming in seconds; default 2. Fixed context windows are re-encoded rather than cache-aware.",
+        "description": "Center-region duration for buffered streaming in seconds; default 2. Fixed context windows are re-encoded rather than cache-aware. Also sizes offline fixed/long_form windows.",
         "required": false,
         "min": 0.001,
-        "default": 2.0
+        "default": 2
       },
       {
         "name": "left_context_sec",
         "type": "float",
-        "description": "Past context included when re-encoding each buffered-streaming window in seconds; default 10.",
+        "description": "Past context included when re-encoding each buffered-streaming window in seconds; default 10. Also applies to offline fixed/long_form windows.",
         "required": false,
-        "min": 0.0,
-        "default": 10.0
+        "min": 0,
+        "default": 10
       },
       {
         "name": "right_context_sec",
         "type": "float",
-        "description": "Future lookahead included when re-encoding each buffered-streaming window in seconds; default 2 and adds equivalent partial-result latency.",
+        "description": "Future lookahead included when re-encoding each buffered-streaming window in seconds; default 2 and adds equivalent partial-result latency. Also applies to offline fixed/long_form windows.",
         "required": false,
-        "min": 0.0,
-        "default": 2.0
+        "min": 0,
+        "default": 2
       },
       {
         "name": "streaming_attention_mode",
@@ -204,7 +224,7 @@
       {
         "name": "vad_model_path",
         "type": "path",
-        "description": "Silero VAD model path used by audio_chunk_mode=vad; default assets/framework/models/silero_vad.",
+        "description": "VAD model path used by audio_chunk_mode=vad (any built-in VAD family); default assets/framework/models/silero_vad.",
         "required": false,
         "default": "assets/framework/models/silero_vad"
       }
@@ -274,7 +294,8 @@
       "GGUF"
     ],
     "docs": [
-      "docs/community_models/parakeet_tdt.md"
+      "docs/models/parakeet_tdt.md",
+      "docs/models/underdog_bark3.md"
     ]
   },
   "sources": [

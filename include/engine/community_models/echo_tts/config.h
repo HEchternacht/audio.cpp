@@ -130,14 +130,14 @@ struct EchoJointAttentionWeights {
     EchoRmsNormWeights k_norm;
 };
 
-struct EchoDitBlockWeights {
+struct EchoDiTBlockWeights {
     EchoJointAttentionWeights attention;
     EchoMlpWeights mlp;
     EchoAdaLnWeights attention_adaln;
     EchoAdaLnWeights mlp_adaln;
 };
 
-struct EchoDitWeights {
+struct EchoDiTWeights {
     EchoTextEncoderWeights text_encoder;
     EchoSpeakerEncoderWeights speaker_encoder;
     EchoRmsNormWeights text_norm;
@@ -148,7 +148,7 @@ struct EchoDitWeights {
     modules::LinearWeights cond_4;  // model_size -> model_size * 3
 
     modules::LinearWeights in_proj;   // latent_size -> model_size, bias
-    std::vector<EchoDitBlockWeights> blocks;
+    std::vector<EchoDiTBlockWeights> blocks;
     EchoRmsNormWeights out_norm;
     modules::LinearWeights out_proj;  // model_size -> latent_size, bias
 };
@@ -161,11 +161,28 @@ struct EchoPcaState {
     float latent_scale = 1.0F;
 };
 
+// Which CFG method to use when sampling (may be expanded in the future)
+enum class EchoCfgMode {
+    Independent,    // Reference independent 2-CFG (speaker, text) method
+    Joint,          // Single CFG (speaker+text) method
+};
+
+// Euler sampline time schedule to use
+enum class EchoScheduleMode {
+    Linear,         // Default, evenly spaced timesteps
+    Sway,           // Irodori-TTS style, more timesteps at the beginning
+};
+
 // Request-level sampler configuration, parsed from spec options.
 struct EchoSamplerOptions {
     int num_steps = 40;
-    float cfg_scale_text = 3.0F;
-    float cfg_scale_speaker = 8.0F;
+    const int num_steps_sway = 12;
+    EchoScheduleMode t_schedule_mode = EchoScheduleMode::Linear;
+    float sway_coeff = -1.0F;
+    EchoCfgMode cfg_mode = EchoCfgMode::Independent;
+    float cfg_scale_text = 3.0F;        // Independent-CFG only
+    float cfg_scale_speaker = 8.0F;     // Independent-CFG only
+    float cfg_scale = 8.0F;             // Joint-CFG only
     float cfg_min_t = 0.5F;
     float cfg_max_t = 1.0F;
     // Evaluate the two unconditional lanes only every Nth step inside the CFG
