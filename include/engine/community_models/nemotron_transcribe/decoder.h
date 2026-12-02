@@ -2,6 +2,7 @@
 
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/core/execution_context.h"
+#include "engine/framework/moe_engine/moe_engine.h"
 
 #include <cstdint>
 #include <functional>
@@ -44,6 +45,7 @@ struct GenerationOptions {
     int64_t top_k = 0;
     float top_p = 1.0F;
     float repetition_penalty = 1.0F;
+    bool repetition_guard = false;
     uint64_t seed = 0;
     std::vector<int32_t> stop_token_ids = {11};
     // Cooperative cancellation is checked between prefill chunks and tokens.
@@ -54,10 +56,7 @@ struct GenerationOptions {
 };
 
 struct DecoderOptions {
-    bool disk_experts = false;
-    bool pin_experts = false;
-    int64_t expert_cache_size = 8;
-    int64_t disk_expert_read_threads = 4;
+    moe::EngineConfig moe{moe::Residency::Resident, false, 8, 4, {}, {}};
 };
 
 // Validates scalar options without loading weights or processing audio. Prompt
@@ -68,6 +67,7 @@ enum class TerminationReason {
     StopToken,
     TokenLimit,
     Cancelled,
+    RepetitionDetected,
 };
 
 struct GenerationResult {

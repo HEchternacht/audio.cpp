@@ -1,5 +1,5 @@
 #include "engine/community_models/parakeet_tdt/encoder.h"
-#include "engine/community_models/parakeet_tdt/bark3.h"
+#include "engine/community_models/parakeet_tdt/routing.h"
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/debug/profiler.h"
@@ -211,6 +211,8 @@ engine::runtime::GraphOptimizationBackend graph_optimizer_backend_for(engine::co
             return engine::runtime::GraphOptimizationBackend::Gpu;
         case engine::core::BackendType::Vulkan:
         case engine::core::BackendType::Metal:
+        case engine::core::BackendType::WebGPU:
+        case engine::core::BackendType::Sycl:
         case engine::core::BackendType::BestAvailable:
             return engine::runtime::GraphOptimizationBackend::Other;
     }
@@ -541,6 +543,7 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
     // does) is folded into this projection's weight and bias at load time — see
     // load_subsampling in weights.cpp.
     x = engine::modules::LinearModule({enc.subsampling_channels * stage3_features, enc.hidden_size, true}).build(ctx, x, enc_weights.subsampling.linear);
+    if (enc_weights.input_block) x = enc_weights.input_block->build(ctx, x, graph->keep_mask);
 
     graph->projected_pos_emb.reserve(static_cast<size_t>(enc.layers));
     graph->projected_pos_emb_computed.reserve(static_cast<size_t>(enc.layers));
@@ -593,9 +596,7 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
     // call at this input length, so this cost is amortized to ~zero and every
     // reused call benefits from the smaller node count.
     const auto opt_backend = graph_optimizer_backend_for(execution_context_->backend_type());
-    const auto opt_options = is_bark3_variant(assets_->config.variant)
-        ? bark3_encoder_graph_options(opt_backend)
-        : engine::runtime::graph_optimization_options_for_backend(opt_backend);
+    const auto opt_options = assets_->impl->encoder_graph_options(opt_backend);
     auto pos_options = opt_options;
     // Copy destinations share externally allocated inputs; keep their views in
     // the producer schedule so gallocr accounts for every referenced tensor.

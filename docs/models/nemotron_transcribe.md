@@ -1,5 +1,8 @@
 # NVIDIA Nemotron 3.5 Transcribe
 
+> [!WARNING]
+> If SOXR is unavailable, a built-in resampler is used. Output may differ from the SOXR path.
+
 `nemotron_transcribe` is an experimental community port of
 [NVIDIA Nemotron 3.5 Transcribe 30B-A4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B).
 It accepts complete recordings through the `asr` task. Instructions select
@@ -59,6 +62,153 @@ chosen decoder file as the model path, rather than the directory containing
 multiple GGUFs. Specs, configs, tokenizer and license notices are embedded.
 The repository also contains readable licenses and a per-tensor format inventory.
 
+## Run
+
+```sh
+build/nemotron/bin/audiocpp_cli --task asr --family nemotron_transcribe \
+  --model models/audiocpp/nemotron-transcribe-iq4_nl.gguf \
+  --backend cuda --audio recording.wav --text-out transcript.txt
+```
+
+Use 16 kHz mono WAV for matched comparisons. Other PCM rates and channel counts
+are averaged to mono and resampled inside this model, using the framework's
+Soxr helper with its linear fallback. The shared CLI/server loaders are unchanged.
+Matched 16 kHz mono inputs pass through without resampling.
+
+Pass each task option with `--request-option key=value`:
+
+| Task | Options |
+| --- | --- |
+| Transcription | Default; optionally `language=ja` |
+| Translation | `template_name=translation`, `target_language=English` |
+| Audio Q&A | `template_name=audio_qa`, `instruct=What is discussed in this recording?` |
+| Language identification | `template_name=language_id` |
+| Word timestamps | `return_timestamps=true` |
+| Speaker-tagged transcription and timings | `diarization=true` |
+
+For the built-in transcription instructions, `language` is a source-language
+hint. Common short and regional tags such as `zh`, `zh-CN` and `ZH_cn` resolve
+to the same language name; custom names such as `Mandarin` are passed through.
+The hint does not force the decoder's output language, and long recordings can
+still produce translations instead of transcripts.
+
+The built-in speaker instruction requests no punctuation or capitalization,
+matching the reference's trained speaker prompt. To request punctuation as well
+as speaker tags, supply an explicit `instruct` that asks for both.
+
+`instruct` replaces the template instruction, including its language hint and
+speaker-tag request. `--text` supplies the instruction when `instruct` is absent.
+Response formatting is preserved. Translation and Q&A templates reject timestamps
+and diarization because their output need not match the source words.
+
+Generation is greedy by default. `max_tokens` overrides the checkpoint setting or
+the native duration budget `max(24, ceil(6 * seconds - 1e-9) + 24)`. Prompt, audio
+and output must fit `nemotron_transcribe.max_context`, default 73,728. The custom
+result records token-limit termination. Sampling options are in the model spec.
+
+Optional `--request-option repetition_guard=true` stops short token loops or sustained
+replay using NVIDIA NeMo-Speech.cpp's repetition guard. It leaves sampling unchanged
+and reports `termination: "repetition_detected"` in the custom result, rather than
+claiming EOS. The partial transcript is retained. This limits runaway generation;
+it does not correct wrong-language output or recover missing speech. The default
+is `false` because legitimate repeated speech can trigger the guard. Guard state
+is local to each generation and is not carried between requests.
+
+The server accepts the same options in JSON at `/v1/audio/transcriptions`.
+Use `/v1/audio/transcriptions/details` for word timestamps and speaker turns.
+The generic `/v1/tasks/run` route also returns `custom_schema_output`, including
+termination and alignment diagnostics. Multipart WAV uploads support the ordinary transcription fields;
+use JSON `options` for task templates, questions and timestamp requests. For example:
+
+```json
+{"model":"nemotron","audio":"recording.wav","options":{"template_name":"audio_qa","instruct":"What is discussed in this recording?"}}
+```
+
+Replace `nemotron` with the configured server model ID. The JSON audio path is
+local to the server. Invalid request options return a client error, including
+when the recording is silent. `top_p=0` keeps the highest-ranked candidate.
+
+The native silence gate returns empty text only when peak amplitude is below
+0.001 and RMS is below 0.00003. It does not trim audio or repair generated text.
+
+## Model
+
+| Field | Value |
+|---|---|
+| Family | `nemotron_transcribe` |
+| Tasks | `asr` |
+| Modes | `offline` |
+| Languages | `auto` |
+| Default package | `nemotron_transcribe_iq4_nl` |
+| Input | Speech audio |
+| Output | Transcript text, with optional word timestamps and speaker turns |
+
+“Model/session default” means no explicit override. The runtime uses the
+checkpoint or session setting, or leaves the optional value unset as described.
+
+## Common Options (use directly)
+
+| Option | Meaning |
+|---|---|
+| `--model` | Model file or directory shown in the examples. |
+| `--backend` | Select an available backend supported by this model. |
+| `--threads` | CPU thread count. |
+| `--log` | Enable runtime logging. |
+| `--audio` | Input audio, where required by the selected task. |
+
+## Request Options (use with `--request-option`)
+
+| Option | Type / values | Default | Description |
+|---|---|---|---|
+| `instruct` | `string` | Model/session default | Audio instruction or question. Replaces the template instruction; defaults to text_input when present. Chat controls and audio locators are rejected. |
+| `template_name` | `default`, `translation`, `audio_qa`, `language_id` | `default` | Instruction template. Audio Q&A requires instruct or text_input. Timestamps and speakers require the default transcription template. |
+| `language` | `string` | `auto` | Source language hint for the default transcription prompt. An explicit instruct replaces this prompt, including its language hint. |
+| `target_language` | `string` | `English` | Target language for the translation template. |
+| `system_prompt` | `string` | Model/session default | Optional system message; the trained default is empty. |
+| `return_timestamps` | `bool` | `false` | Run the checkpoint CTC head for source-language word timestamps. Failed streams return no fabricated word rows. |
+| `diarization` | `bool` | `false` | Request speaker-tagged transcription, CTC words and speaker activity turns. An explicit instruct must request speaker tags itself. |
+| `max_tokens` | `int` | Model/session default | Maximum generated response tokens. Defaults to generation_config or native duration budget max(24,ceil(6*audio_seconds)+24). Prompt and output must fit max_context. Declared range: minimum 1. |
+| `do_sample` | `bool` | `false` | Sample tokens instead of greedy decoding. |
+| `temperature` | `float` | `1` | Positive sampling temperature when do_sample is true. |
+| `top_k` | `int` | `0` | Sampling candidate count; zero disables top-k filtering. Declared range: minimum 0. |
+| `top_p` | `float` | `1` | Nucleus probability when sampling. Declared range: minimum 0, maximum 1. |
+| `repetition_guard` | `bool` | `false` | Stop runaway token repetition and report repetition_detected termination. May truncate genuine repeated speech; does not repair the transcript. |
+| `repetition_penalty` | `float` | `1` | Positive token repetition penalty. |
+| `seed` | `int` | `0` | Sampling seed. Declared range: minimum 0. |
+
+## Session Options (use with `--session-option`)
+
+MoE defaults: resident banks, pinning off, eight cache slots, four read threads,
+zero CPU MoE layers; CPU share is zero.
+Use the [shared MoE controls](../usage.md#shared-moe-session-controls) via CLI
+flags, `--session-option`, or the server model's `session_options`.
+Legacy `nemotron_transcribe.disk_experts`, `.pin_experts`, `.expert_cache_size`,
+and `.disk_expert_read_threads` aliases remain accepted.
+For CPU-layer placement, use the shared `moe_cpu_expert_layers` key.
+Supplying both a canonical key and its alias is an error, even with equal values.
+CPU counts select the first N MoE ordinals, skipping dense-only backbone layers.
+CPU-selected layers override `moe_cpu_share` and retain bounded CPU caches in
+staged mode. Pinning is accepted but inactive without staging.
+
+| Option | Type / values | Default | Description |
+|---|---|---|---|
+| `moe_disk_experts` | `bool` | `false` | Keep routed expert weights in the GGUF/host memory and stage selected experts through a bounded backend cache. Dense weights stay on the selected backend; CPU expert placement is independent. |
+| `moe_pin_experts` | `bool` | `false` | With disk_experts, retain complete native expert banks in pinned host RAM for direct uploads. Requires pinned host-buffer support. |
+| `moe_expert_cache_size` | `int` | `8` | Resident expert slots per routed layer with disk_experts. Must cover the model's experts per token and cannot exceed its expert count. Declared range: minimum 1. |
+| `moe_disk_expert_read_threads` | `int` | `4` | Host workers for staging GGUF expert ranges when disk_experts is true and pin_experts is false. Parallel reads require OpenMP or Apple dispatch. Declared range: minimum 1, maximum 64. |
+| `moe_cpu_expert_layers` | `int` | `0` | First N routed MoE layers on CPU; dense-only layers do not count. |
+| `moe_cpu_share` | `float` | `0` | CPU share of eligible staged GPU misses, 0–1; requires `moe_disk_experts=true`. CPU-selected layers take precedence. |
+| `nemotron_transcribe.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Native preserves mixed packaged tensor types. Changing this may greatly increase model memory. |
+| `nemotron_transcribe.max_context` | `int` | `73728` | Combined text, audio and output context, bounded by backbone positions. Matches native SALM serving default. Declared range: minimum 1. |
+| `nemotron_transcribe.prefill_batch_size` | `int` | `64` | Text/audio rows per decoder prefill graph. Declared range: minimum 1, maximum 2048. |
+| `nemotron_transcribe.flash_attention` | `bool` | `true` | Use flash attention in the speech and speaker encoders. |
+| `nemotron_transcribe.encoder_window_size` | `int` | `500` | Core encoder window in 80 ms output frames; the native default is 40 seconds. Declared range: minimum 1, maximum 5000. |
+| `nemotron_transcribe.encoder_left_context` | `int` | `50` | Encoder window left context in 80 ms frames. Declared range: minimum 0, maximum 5000. |
+| `nemotron_transcribe.encoder_right_context` | `int` | `50` | Encoder window right context in 80 ms frames. Declared range: minimum 0, maximum 5000. |
+| `nemotron_transcribe.speaker_cache_size` | `int` | `188` | Native serving speaker cache in 80 ms frames, distinct from training configuration. At least two rows per speaker are required. Declared range: minimum 16, maximum 5000. |
+| `nemotron_transcribe.speaker_fifo_size` | `int` | `40` | Recent speaker FIFO size in 80 ms frames. Declared range: minimum 0, maximum 5000. |
+| `nemotron_transcribe.speaker_update_period` | `int` | `300` | Native serving speaker-cache update period in 80 ms frames. Declared range: minimum 1, maximum 5000. |
+
 ## Prepare weights
 
 Use the full BF16 checkpoint, not the separately packed NVFP4 release. The initial
@@ -99,14 +249,14 @@ not need symbolic-link privileges.
 
 ```sh
 uv run --no-project --python .venv-nemotron python \
-  tools/community_models/convert_nemotron_transcribe.py \
+  tools/gguf/nemotron_transcribe/nemotron_transcribe_convert.py \
   --source models/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B \
   --reference reference/NeMo-Speech.cpp \
   --quantizer build/nemotron-quantizer/bin/llama-quantize \
   --output models/native/nemotron-transcribe-iq4_nl.gguf --threads 16
 
 uv run --no-project --python .venv-nemotron python \
-  tools/community_models/prepare_nemotron_transcribe.py \
+  tools/gguf/nemotron_transcribe/nemotron_transcribe_prepare.py \
   --source models/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B \
   --decoder models/native/nemotron-transcribe-iq4_nl.gguf \
   --encoder models/native/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-Encoder-F16.gguf \
@@ -144,7 +294,7 @@ its paired encoder directly from the full checkpoint:
 
 ```sh
 uv run --no-project --python .venv-nemotron python \
-  tools/community_models/export_nemotron_transcribe_bf16.py \
+  tools/gguf/nemotron_transcribe/nemotron_transcribe_bf16_export.py \
   --source models/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B \
   --reference reference/NeMo-Speech.cpp \
   --output models/native/nemotron-transcribe-source-BF16.gguf
@@ -160,7 +310,7 @@ trained frontend window while streaming one shared padded cache:
 
 ```sh
 uv run --no-project --python .venv-nemotron python \
-  tools/community_models/quantize_nemotron_transcribe.py \
+  tools/gguf/nemotron_transcribe/nemotron_transcribe_quantize.py \
   --source-bf16-gguf models/native/nemotron-transcribe-source-BF16.gguf \
   --quantizer build/nemotron-quantizer/bin/llama-quantize \
   --profile q4_k --threads 16 \
@@ -188,77 +338,27 @@ and package round-trips, then run:
 
 ```sh
 uv run --no-project --python .venv-nemotron python \
-  tests/community_models/nemotron_transcribe/test_quantize.py
+  tests/nemotron_transcribe/test_quantize.py
 ```
 
 In PowerShell, set the executable with
 `$env:NEMOTRON_TEST_QUANTIZER = 'build/nemotron-quantizer/bin/llama-quantize.exe'`.
 
-## Run
-
-```sh
-build/nemotron/bin/audiocpp_cli --task asr --family nemotron_transcribe \
-  --model models/audiocpp/nemotron-transcribe-iq4_nl.gguf \
-  --backend cuda --audio recording.wav --text-out transcript.txt
-```
-
-Use 16 kHz mono WAV for matched comparisons. Other PCM rates and channel counts
-are averaged to mono and resampled inside this model, using the framework's
-Soxr helper with its linear fallback. The shared CLI/server loaders are unchanged.
-Matched 16 kHz mono inputs pass through without resampling.
-
-Pass each task option with `--request-option key=value`:
-
-| Task | Options |
-| --- | --- |
-| Transcription | Default; optionally `language=ja` |
-| Translation | `template_name=translation`, `target_language=English` |
-| Audio Q&A | `template_name=audio_qa`, `instruct=What is discussed in this recording?` |
-| Language identification | `template_name=language_id` |
-| Word timestamps | `return_timestamps=true` |
-| Speaker-tagged transcription and timings | `diarization=true` |
-
-`instruct` replaces the template instruction, including its language hint and
-speaker-tag request. `--text` supplies the instruction when `instruct` is absent.
-Response formatting is preserved. Translation and Q&A templates reject timestamps
-and diarization because their output need not match the source words.
-
-Generation is greedy by default. `max_tokens` overrides the checkpoint setting or
-the native duration budget `max(24, ceil(6 * seconds - 1e-9) + 24)`. Prompt, audio
-and output must fit `nemotron_transcribe.max_context`, default 73,728. The custom
-result records token-limit termination. Sampling options are in the model spec.
-
-The server accepts the same options in JSON at `/v1/audio/transcriptions`.
-Use `/v1/audio/transcriptions/details` for word timestamps and speaker turns.
-The generic `/v1/tasks/run` route also returns `custom_schema_output`, including
-termination and alignment diagnostics. Multipart WAV uploads support the ordinary transcription fields;
-use JSON `options` for task templates, questions and timestamp requests. For example:
-
-```json
-{"model":"nemotron","audio":"recording.wav","options":{"template_name":"audio_qa","instruct":"What is discussed in this recording?"}}
-```
-
-Replace `nemotron` with the configured server model ID. The JSON audio path is
-local to the server. Invalid request options return a client error, including
-when the recording is silent. `top_p=0` keeps the highest-ranked candidate.
-
-The native silence gate returns empty text only when peak amplitude is below
-0.001 and RMS is below 0.00003. It does not trim audio or repair generated text.
-
 ## CPU weight offload
 
-`nemotron_transcribe.disk_experts=true` keeps routed expert banks in their native
+`moe_disk_experts=true` keeps routed expert banks in their native
 GGUF format in host memory and uploads selected experts into a bounded cache.
-Expert arithmetic, dense decoder layers and the speech encoder still run on
-the selected backend. Offload is disabled by default and requires
+Dense decoder layers and the speech encoder remain on the selected backend;
+`moe_cpu_expert_layers` selects CPU expert execution independently.
+Offload is disabled by default and requires
 `nemotron_transcribe.weight_type=native`.
 
 ```sh
 build/debug/bin/audiocpp_cli --task asr --family nemotron_transcribe \
   --model models/nemotron-transcribe-30b-a4b-experts-Q4_K_S.gguf \
   --backend cuda --audio recording.wav --log \
-  --session-option nemotron_transcribe.disk_experts=true \
-  --session-option nemotron_transcribe.expert_cache_size=8 \
+  --session-option moe_disk_experts=true \
+  --session-option moe_expert_cache_size=8 \
   --session-option nemotron_transcribe.prefill_batch_size=1024
 ```
 
@@ -269,10 +369,10 @@ experts per token and cannot exceed the checkpoint's expert count. The existing
 `prefill_batch_size` control also applies to offload: larger batches amortize
 expert transfers, use more activation memory and can change numerical rounding.
 
-`nemotron_transcribe.pin_experts=true` optionally retains complete expert banks
+`moe_pin_experts=true` optionally retains complete expert banks
 in pinned host RAM for direct uploads. This consumes host memory approximately
 equal to the native expert payload and requires backend pinned-buffer support.
-With pinning disabled, `disk_expert_read_threads` controls host staging copies
+With pinning disabled, `moe_disk_expert_read_threads` controls host staging copies
 (default four); parallel staging requires OpenMP or Apple dispatch. Set it to
 one in builds without either facility.
 
@@ -342,7 +442,7 @@ frontend. Both runtimes also omit one repeated sentence pair in a four-repeat
 56.44-second fixture; the distinct 49-second dialogue includes all eight turns.
 These results do not establish hour-long accuracy. Full-model Metal and Vulkan
 execution, broad multilingual accuracy and actual hour-long audio remain untested.
-See the [validation record](nemotron_transcribe_validation.md) for pinned inputs,
+See the [validation record](../reports/nemotron_transcribe_validation.md) for pinned inputs,
 settings, commands and observed outputs.
 
 All four downloadable profiles also passed CUDA task checks on the synthetic
@@ -365,3 +465,7 @@ every storage type.
 Weights retain OpenMDW-1.1 and component notices. Runtime alignment adaptations
 and Unicode/numerical attributions are in the model's `THIRD_PARTY_NOTICES.md`
 and `LICENSE.apache-2.0`.
+
+### MoE engine policies
+
+The routed backbone accepts independent placement and cache-eviction policies through `moe_policy` and stage-scoped `moe_policy_params.placement.*` / `moe_policy_params.eviction.*`. See [shared controls and policy parameters](../usage.md#independent-moe-policies). Omitted policies preserve the model's existing residency and CPU-layer defaults. Active policies require staged experts; shared/dense branches and model state remain on their existing paths.

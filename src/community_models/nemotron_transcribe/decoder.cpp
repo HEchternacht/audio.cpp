@@ -1,9 +1,11 @@
 #include "engine/community_models/nemotron_transcribe/decoder.h"
+#include "engine/community_models/nemotron_transcribe/repetition_guard.h"
 
 #include "engine/framework/core/backend_weight_store.h"
-#include "engine/framework/core/disk_expert_weight_store.h"
+#include "engine/framework/moe_engine/moe_prepared_graph.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/kv_cache.h"
+#include "engine/framework/modules/feed_forward_modules.h"
 #include "engine/framework/sampling/hf_sampler.h"
 
 #include <ggml-alloc.h>
@@ -14,6 +16,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <type_traits>
@@ -29,15 +32,11 @@ constexpr size_t kWeightArenaBytes = 4 * 1024 * 1024;
 struct ContextDeleter {
     void operator()(ggml_context * value) const { ggml_free(value); }
 };
-struct AllocatorDeleter {
-    void operator()(ggml_gallocr_t value) const { ggml_gallocr_free(value); }
-};
 struct BufferDeleter {
     void operator()(ggml_backend_buffer_t value) const { ggml_backend_buffer_free(value); }
 };
 using Context = std::unique_ptr<ggml_context, ContextDeleter>;
 using Buffer = std::unique_ptr<std::remove_pointer_t<ggml_backend_buffer_t>, BufferDeleter>;
-using Allocator = std::unique_ptr<std::remove_pointer_t<ggml_gallocr_t>, AllocatorDeleter>;
 
 double elapsed_ms(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -137,12 +136,8 @@ struct LayerWeights {
     ggml_tensor * k = nullptr;
     ggml_tensor * v = nullptr;
     ggml_tensor * attention_out = nullptr;
-    ggml_tensor * router = nullptr;
-    ggml_tensor * router_bias = nullptr;
-    ggml_tensor * experts_up = nullptr;
-    ggml_tensor * experts_down = nullptr;
-    ggml_tensor * shared_up = nullptr;
-    ggml_tensor * shared_down = nullptr;
+    modules::FeedForwardWeights shared;
+    moe::LayerId expert;
 };
 
 struct Weights {
@@ -150,8 +145,7 @@ struct Weights {
     ggml_tensor * final_norm = nullptr;
     ggml_tensor * output = nullptr;
     std::vector<LayerWeights> layers;
-    core::DiskExpertWeightStore * disk_store = nullptr;
-    std::vector<size_t> disk_groups;
+    moe::MoeEngine * experts = nullptr;
 };
 
 // Caches have their own allocation so all bounded prefill/decode graphs share
@@ -281,12 +275,16 @@ ggml_tensor * build_mamba(ggml_context * g, ggml_cgraph * graph, ggml_tensor * i
 
 ggml_tensor * build_attention(ggml_context * g, ggml_tensor * input, const LayerWeights & w,
     const DecoderConfig & c, DecoderState & state, size_t layer, ggml_tensor * slots,
-    ggml_tensor * mask, int64_t steps) {
+    ggml_tensor * mask, int64_t steps, ggml_cgraph * cache_updates = nullptr) {
     auto * q = ggml_mul_mat(g, w.q, input);
     auto * k = ggml_mul_mat(g, w.k, input);
     auto * v = ggml_mul_mat(g, w.v, input);
     k = ggml_set_rows(g, state.key(layer), k, slots);
     v = ggml_set_rows(g, state.value(layer), v, slots);
+    if (cache_updates) {
+        ggml_build_forward_expand(cache_updates, k);
+        ggml_build_forward_expand(cache_updates, v);
+    }
     q = ggml_cont(g, ggml_permute(g,
         ggml_reshape_3d(g, q, c.attention_head_dim, c.attention_heads, steps), 0, 2, 1, 3));
     k = ggml_permute(g, ggml_reshape_3d(g, k,
@@ -300,71 +298,22 @@ ggml_tensor * build_attention(ggml_context * g, ggml_tensor * input, const Layer
     return ggml_mul_mat(g, w.attention_out, attended);
 }
 
-struct Routing {
-    ggml_tensor * ids;
-    ggml_tensor * scales;
-};
-
-Routing build_routing(ggml_context * g, ggml_tensor * input, const LayerWeights & w,
-    const DecoderConfig & c, int64_t steps) {
-    auto * logits = ggml_mul_mat(g, w.router, input);
-    ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
-    auto * probabilities = ggml_sigmoid(g, logits);
-    auto * selected_ids = ggml_argsort_top_k(g, ggml_add(g, probabilities, w.router_bias),
-        static_cast<int>(c.experts_per_token));
-    // Correction bias affects ranking only. Gather the original probabilities.
-    auto * selected = ggml_get_rows(g,
-        ggml_reshape_3d(g, probabilities, 1, c.experts, steps), selected_ids);
-    selected = ggml_reshape_2d(g, selected, c.experts_per_token, steps);
-    auto * denominator = ggml_clamp(g, ggml_sum_rows(g, selected), 6.103515625e-5F,
-        std::numeric_limits<float>::infinity());
-    selected = ggml_scale(g, ggml_div(g, selected, denominator), c.routed_scaling_factor);
-    return {selected_ids, selected};
-}
-
-ggml_tensor * build_experts(ggml_context * g, ggml_tensor * input, ggml_tensor * ids,
-    const LayerWeights & w) {
-    auto * expanded = input;
-    if (w.experts_up->ne[0] > expanded->ne[0]) {
-        expanded = ggml_pad(g, expanded, static_cast<int>(w.experts_up->ne[0] - expanded->ne[0]), 0, 0, 0);
-    }
-    auto * up = ggml_mul_mat_id(g, w.experts_up, expanded, ids);
-    auto * activated = ggml_sqr(g, ggml_relu(g, up));
-    if (w.experts_down->ne[0] > activated->ne[0]) {
-        activated = ggml_pad(g, activated, static_cast<int>(w.experts_down->ne[0] - activated->ne[0]), 0, 0, 0);
-    }
-    auto * routed = ggml_mul_mat_id(g, w.experts_down, activated, ids);
-    return routed;
-}
-
-ggml_tensor * build_moe(ggml_context * g, ggml_tensor * input, const LayerWeights & w,
-    const DecoderConfig & c, int64_t steps) {
-    const auto routing = build_routing(g, input, w, c, steps);
-    auto * expanded = ggml_reshape_3d(g, input, c.hidden_size, 1, steps);
-    auto * routed = build_experts(g, expanded, routing.ids, w);
-    routed = ggml_mul(g, routed, ggml_reshape_3d(g, routing.scales, 1, c.experts_per_token, steps));
-    routed = ggml_cont(g, ggml_permute(g, routed, 1, 0, 2, 3));
-    routed = ggml_reshape_2d(g, ggml_sum_rows(g, routed), c.hidden_size, steps);
-    auto * shared = ggml_mul_mat(g, w.shared_up, input);
-    shared = ggml_sqr(g, ggml_relu(g, shared));
-    shared = ggml_mul_mat(g, w.shared_down, shared);
-    return ggml_add(g, routed, shared);
-}
 
 class DecoderGraph {
 public:
     DecoderGraph(const DecoderConfig & c, const Weights & w, DecoderState & state,
-        core::ExecutionContext & execution, int64_t steps, bool prompt)
-        : execution_(execution), state_(state), steps_(steps), prompt_(prompt), hidden_size_(c.hidden_size), weights_(w) {
-        context_.reset(ggml_init({kGraphArenaBytes, nullptr, true}));
-        if (!context_) throw std::runtime_error("Nemotron-H graph context allocation failed");
-        auto * g = context_.get();
-        graph_ = ggml_new_graph_custom(g, kGraphNodes, false);
-        if (w.disk_store) {
-            offload_inputs_.reset(ggml_init({64 * ggml_tensor_overhead(), nullptr, true}));
-            if (!offload_inputs_) throw std::runtime_error("Nemotron-H offload input context allocation failed");
-        }
-        auto * inputs = w.disk_store ? offload_inputs_.get() : g;
+        core::ExecutionContext & execution, int64_t steps, bool prompt, bool needs_logits = true)
+        : execution_(execution), state_(state), steps_(steps), prompt_(prompt), hidden_size_(c.hidden_size), weights_(w),
+          workspace_(w.experts->staged() ? std::make_shared<core::GraphWorkspace>(execution.backend()) : nullptr),
+          prepared_(execution, {"nemotron_transcribe.decoder", kGraphArenaBytes, kGraphNodes,
+              w.experts->staged() ? 64 * ggml_tensor_overhead() : 0}, workspace_) {
+        shared_config_.hidden_size = c.hidden_size;
+        shared_config_.intermediate_size = c.shared_expert_width;
+        shared_config_.use_bias = false;
+        shared_config_.activation = modules::FeedForwardActivation::ReluSquared;
+        auto * g = prepared_.build_context().ggml;
+        graph_ = prepared_.graph();
+        auto * inputs = w.experts->staged() ? prepared_.persistent_build_context().ggml : g;
         ids_ = ggml_new_tensor_1d(inputs, GGML_TYPE_I32, steps);
         ggml_set_input(ids_);
         if (c.block_pattern.find('M') != std::string::npos) {
@@ -393,20 +342,41 @@ public:
             audio_scratch_.resize(static_cast<size_t>(c.hidden_size * steps));
             text_mask_scratch_.resize(static_cast<size_t>(steps));
         }
-        if (w.disk_store) {
+        if (w.experts->staged()) {
             build_offload(c, w, cur);
             return;
         }
+        if (prompt && w.experts->config().cpu_layers.empty()) {
+            body_id_ = prepared_.add_entry_point("body", 0);
+            prefill_body_ = prepared_.graph(body_id_);
+        }
+        auto ctx = prepared_.build_context();
+        ctx.module_instance_name = "nemotron_transcribe.decoder";
+        ctx.elide_identity_reshapes = true;
         for (size_t i = 0; i < c.block_pattern.size(); ++i) {
             const auto & layer = w.layers[i];
             auto * residual = cur;
             cur = rms_norm(g, cur, layer.norm, c.rms_norm_eps);
             switch (c.block_pattern[i]) {
-                case 'M': cur = build_mamba(g, graph_, cur, layer, c, state, i, sequence_id_, steps); break;
-                case 'A': cur = build_attention(g, cur, layer, c, state, i, slots_, mask_, steps); break;
-                case 'E': cur = build_moe(g, cur, layer, c, steps); break;
+                case 'M': cur = build_mamba(g, prefill_body_ ? prefill_body_ : graph_,
+                    cur, layer, c, state, i, sequence_id_, steps); break;
+                case 'A': cur = build_attention(g, cur, layer, c, state, i, slots_, mask_, steps,
+                    prefill_body_ ? prefill_body_ : (!needs_logits ? graph_ : nullptr)); break;
+                case 'E': {
+                    auto shared = modules::FeedForwardModule(shared_config_).build(ctx, core::wrap_tensor(cur, core::TensorShape::from_dims({steps_, c.hidden_size})), layer.shared);
+                    cur = ggml_add(g, w.experts->build(prepared_, layer.expert, cur), shared.tensor);
+                    break;
+                }
             }
             cur = ggml_add(g, cur, residual);
+        }
+        // Intermediate chunks need only recurrent/KV updates. Copy their graph
+        // into the full graph so both executions share the same tensor allocation.
+        if (prefill_body_) ggml_graph_cpy(prefill_body_, graph_);
+        if (!needs_logits) {
+
+            prepared_.allocate();
+            return;
         }
         // All tokens update state, but only the last row needs the large head.
         cur = ggml_view_2d(g, cur, c.hidden_size, 1, cur->nb[1], (steps - 1) * cur->nb[1]);
@@ -414,25 +384,13 @@ public:
         logits_ = ggml_mul_mat(g, w.output, cur);
         ggml_set_output(logits_);
         ggml_build_forward_expand(graph_, logits_);
-        core::validate_backend_graph_supported(execution.backend(), graph_, "Nemotron-H decoder");
-        allocator_.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(execution.backend())));
-        if (!allocator_ || !ggml_gallocr_alloc_graph(allocator_.get(), graph_)) {
-            throw std::runtime_error("Nemotron-H decoder graph allocation failed");
-        }
-        core::prepare_host_graph_plan(execution_, graph_, plan_);
-    }
-
-    ~DecoderGraph() {
-        plan_.reset();
-        if (offload_graphs_.empty()) core::release_backend_graph_resources(execution_.backend(), graph_, true);
-        for (auto & entry : offload_plans_) entry.second.reset();
-        for (auto * graph : offload_graphs_) core::release_backend_graph_resources(execution_.backend(), graph, true);
+        prepared_.allocate();
     }
 
     int64_t steps() const { return steps_; }
 
     void run_prompt(const std::vector<int32_t> & ids, const std::vector<float> & audio,
-        int64_t first_audio, int64_t audio_frames, int64_t offset) {
+        int64_t first_audio, int64_t audio_frames, int64_t offset, bool output_logits) {
         if (!prompt_) throw std::runtime_error("Nemotron-H prompt graph mismatch");
         std::fill(audio_scratch_.begin(), audio_scratch_.end(), 0.0F);
         std::fill(text_mask_scratch_.begin(), text_mask_scratch_.end(), 1.0F);
@@ -446,7 +404,7 @@ public:
         }
         ggml_backend_tensor_set(audio_, audio_scratch_.data(), 0, audio_scratch_.size() * sizeof(float));
         ggml_backend_tensor_set(text_mask_, text_mask_scratch_.data(), 0, text_mask_scratch_.size() * sizeof(float));
-        run(ids.data() + offset);
+        run(ids.data() + offset, output_logits);
     }
 
     void run_token(int32_t token) {
@@ -460,165 +418,56 @@ public:
 private:
     void build_offload(const DecoderConfig & c, const Weights & weights,
         ggml_tensor * embeddings) {
-        const auto h = c.hidden_size, k = c.experts_per_token;
-        const auto first = c.block_pattern.find('E');
-        slots_count_ = weights.layers.at(first).experts_up->ne[2];
-        expert_rows_ = std::min<int64_t>(steps_, 32);
-        while ((expert_rows_ & (expert_rows_ - 1)) != 0) ++expert_rows_;
-        const auto rows = slots_count_ * expert_rows_;
-        auto * persistent = offload_inputs_.get();
-        hidden_ = ggml_new_tensor_2d(persistent, GGML_TYPE_F32, h, steps_);
+        const auto h = c.hidden_size;
+        auto * persistent = prepared_.persistent_build_context().ggml;
         x_ = ggml_new_tensor_2d(persistent, GGML_TYPE_F32, h, steps_);
         shared_ = ggml_new_tensor_2d(persistent, GGML_TYPE_F32, h, steps_);
-        scales_ = ggml_new_tensor_2d(persistent, GGML_TYPE_F32, k, steps_);
-        routing_ids_ = ggml_new_tensor_2d(persistent, GGML_TYPE_F32, k, steps_);
-        expert_output_ = ggml_new_tensor_2d(persistent, GGML_TYPE_F32, h, k * steps_ + rows);
-        source_rows_ = ggml_new_tensor_1d(persistent, GGML_TYPE_I32, rows);
-        target_rows_ = ggml_new_tensor_1d(persistent, GGML_TYPE_I64, rows);
-        slot_ids_ = ggml_new_tensor_2d(persistent, GGML_TYPE_I32, 1, rows);
-        for (auto * tensor : {hidden_, x_, shared_, scales_, routing_ids_, expert_output_, source_rows_, target_rows_, slot_ids_})
-            ggml_set_input(tensor);
-        offload_buffer_.reset(ggml_backend_alloc_ctx_tensors(persistent, execution_.backend()));
-        if (!offload_buffer_) throw std::runtime_error("Nemotron-H offload input allocation failed");
-        ggml_backend_buffer_clear(offload_buffer_.get(), 0);
-        allocator_.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(execution_.backend())));
-        if (!allocator_) throw std::runtime_error("Nemotron-H offload workspace allocation failed");
-        auto * g = context_.get();
-        ggml_cgraph * largest = nullptr;
-        size_t maximum = 0;
-        const auto add = [&](ggml_cgraph * graph) {
-            core::validate_backend_graph_supported(execution_.backend(), graph, "Nemotron-H offload");
-            size_t bytes = 0;
-            ggml_gallocr_reserve_n_size(allocator_.get(), graph, nullptr, nullptr, &bytes);
-            if (!largest || bytes > maximum) { largest = graph; maximum = bytes; }
-            offload_graphs_.push_back(graph);
-        };
+        for (auto * tensor : {x_, shared_}) ggml_set_input(tensor);
+        prepared_.allocate_persistent();
+        prepared_.clear_persistent();
+
+        auto * g = prepared_.build_context().ggml;
+        auto ctx = prepared_.build_context();
+        ctx.module_instance_name = "nemotron_transcribe.offload";
+        ctx.elide_identity_reshapes = true;
         ggml_build_forward_expand(graph_, ggml_cpy(g, embeddings, x_));
-        add(graph_);
+        std::vector<moe::MoePreparedGraph::Step> sequence{size_t{0}};
         for (size_t i = 0; i < c.block_pattern.size(); ++i) {
             const auto & layer = weights.layers[i];
-            auto * graph = ggml_new_graph_custom(g, 128, false);
+            const auto id = prepared_.add_graph("layer_" + std::to_string(i), 128);
+            auto * graph = prepared_.graph(id);
             auto * normalized = rms_norm(g, x_, layer.norm, c.rms_norm_eps);
             if (c.block_pattern[i] == 'E') {
-                const auto routing = build_routing(g, normalized, layer, c, steps_);
-                auto * shared = ggml_mul_mat(g, layer.shared_up, normalized);
-                shared = ggml_sqr(g, ggml_relu(g, shared));
-                shared = ggml_mul_mat(g, layer.shared_down, shared);
-                for (const auto & copy : {std::make_pair(normalized, hidden_), std::make_pair(shared, shared_),
-                         std::make_pair(routing.scales, scales_),
-                         std::make_pair(ggml_cast(g, routing.ids, GGML_TYPE_F32), routing_ids_)})
-                    ggml_build_forward_expand(graph, ggml_cpy(g, copy.first, copy.second));
+                auto shared = modules::FeedForwardModule(shared_config_).build(ctx,
+                    core::wrap_tensor(normalized, core::TensorShape::from_dims({steps_, h})), layer.shared);
+                ggml_build_forward_expand(graph, ggml_cpy(g, shared.tensor, shared_));
+                const auto call = weights.experts->add_call(layer.expert, {steps_, h, h}, workspace_);
+                weights.experts->build_inputs(call, prepared_, id, normalized);
+                const auto finish = prepared_.add_graph("finish_" + std::to_string(i), 64);
+                auto * output = ggml_add(g, weights.experts->build_result(call, prepared_), shared_);
+                ggml_build_forward_expand(prepared_.graph(finish), ggml_cpy(g, ggml_add(g, output, x_), x_));
+                sequence.emplace_back(id); sequence.emplace_back(call); sequence.emplace_back(finish);
             } else {
                 auto * output = c.block_pattern[i] == 'M'
                     ? build_mamba(g, graph, normalized, layer, c, state_, i, sequence_id_, steps_)
                     : build_attention(g, normalized, layer, c, state_, i, slots_, mask_, steps_);
                 ggml_build_forward_expand(graph, ggml_cpy(g, ggml_add(g, output, x_), x_));
             }
-            layer_graphs_.push_back(graph);
-            add(graph);
-            std::vector<ggml_cgraph *> experts;
-            if (c.block_pattern[i] == 'E') {
-                for (int64_t count = 1; count <= expert_rows_; count *= 2) {
-                    auto * expert_graph = ggml_new_graph_custom(g, 64, false);
-                    const auto n = slots_count_ * count;
-                    auto * source = ggml_view_1d(g, source_rows_, n, 0);
-                    auto * target = ggml_view_1d(g, target_rows_, n, 0);
-                    auto * ids = ggml_view_2d(g, slot_ids_, 1, n, slot_ids_->nb[1], 0);
-                    auto * input = ggml_reshape_3d(g, ggml_get_rows(g, hidden_, source), h, 1, n);
-                    auto * output = build_experts(g, input, ids, layer);
-                    ggml_build_forward_expand(expert_graph, ggml_set_rows(g, expert_output_,
-                        ggml_reshape_2d(g, output, h, n), target));
-                    experts.push_back(expert_graph);
-                    add(expert_graph);
-                }
-            }
-            expert_graphs_.push_back(std::move(experts));
+            if (c.block_pattern[i] != 'E') sequence.emplace_back(id);
         }
-        finish_ = ggml_new_graph_custom(g, 64, false);
-        auto * experts = ggml_view_3d(g, expert_output_, h, k, steps_,
-            h * sizeof(float), h * k * sizeof(float), 0);
-        auto * routed = ggml_mul(g, experts, ggml_reshape_3d(g, scales_, 1, k, steps_));
-        routed = ggml_cont(g, ggml_permute(g, routed, 1, 0, 2, 3));
-        routed = ggml_reshape_2d(g, ggml_sum_rows(g, routed), h, steps_);
-        ggml_build_forward_expand(finish_, ggml_cpy(g, ggml_add(g, ggml_add(g, routed, shared_), x_), x_));
-        add(finish_);
-        final_ = ggml_new_graph_custom(g, 64, false);
+        final_ = prepared_.add_graph("final", 64);
         auto * last = ggml_view_2d(g, x_, h, 1, x_->nb[1], (steps_ - 1) * x_->nb[1]);
         logits_ = ggml_mul_mat(g, weights.output, rms_norm(g, last, weights.final_norm, c.rms_norm_eps));
         ggml_set_output(logits_);
-        ggml_build_forward_expand(final_, logits_);
-        add(final_);
-        if (!ggml_gallocr_reserve(allocator_.get(), largest))
-            throw std::runtime_error("Nemotron-H offload workspace reservation failed");
-        for (auto * graph : offload_graphs_) {
-            if (!ggml_gallocr_reserve(allocator_.get(), graph) || !ggml_gallocr_alloc_graph(allocator_.get(), graph))
-                throw std::runtime_error("Nemotron-H offload graph allocation failed");
-            core::prepare_host_graph_plan(execution_, graph, offload_plans_[graph]);
-        }
+        ggml_build_forward_expand(prepared_.graph(final_), logits_);
+        sequence.emplace_back(final_);
+        offload_sequence_ = prepared_.add_sequence(std::move(sequence));
+        prepared_.allocate();
         debug::timing_log_scalar("nemotron_transcribe.decoder.offload_workspace_mb",
-            ggml_gallocr_get_buffer_size(allocator_.get(), 0) / (1024.0 * 1024.0));
-        routing_scratch_.resize(static_cast<size_t>(k * steps_));
-        by_expert_.resize(static_cast<size_t>(c.experts));
-        source_scratch_.resize(static_cast<size_t>(rows));
-        target_scratch_.resize(static_cast<size_t>(rows));
-        slot_scratch_.resize(static_cast<size_t>(rows));
+            workspace_->bytes() / (1024.0 * 1024.0));
     }
 
-    void run_offload() {
-        const auto compute = [&](ggml_cgraph * graph) {
-            if (core::compute_graph(execution_, graph, offload_plans_.at(graph), "nemotron_transcribe.decoder.offload") != GGML_STATUS_SUCCESS)
-                throw std::runtime_error("Nemotron-H offload graph execution failed");
-        };
-        compute(graph_);
-        const auto k = scales_->ne[0];
-        for (size_t layer = 0; layer < layer_graphs_.size(); ++layer) {
-            compute(layer_graphs_[layer]);
-            if (expert_graphs_[layer].empty()) continue;
-            ggml_backend_tensor_get(routing_ids_, routing_scratch_.data(), 0, routing_scratch_.size() * sizeof(float));
-            for (auto & pairs : by_expert_) pairs.clear();
-            for (size_t pair = 0; pair < routing_scratch_.size(); ++pair)
-                by_expert_.at(static_cast<size_t>(routing_scratch_[pair])).push_back(static_cast<int32_t>(pair));
-            std::vector<int32_t> experts;
-            for (size_t expert = 0; expert < by_expert_.size(); ++expert)
-                if (!by_expert_[expert].empty()) experts.push_back(static_cast<int32_t>(expert));
-            std::stable_sort(experts.begin(), experts.end(), [&](int32_t a, int32_t b) {
-                return by_expert_[a].size() > by_expert_[b].size();
-            });
-            for (size_t first = 0; first < experts.size(); first += slots_count_) {
-                const std::vector<int32_t> group(experts.begin() + first,
-                    experts.begin() + std::min(experts.size(), first + static_cast<size_t>(slots_count_)));
-                const auto mapped = weights_.disk_store->stage(weights_.disk_groups[layer], group);
-                size_t maximum = 0;
-                for (auto expert : group) maximum = std::max(maximum, by_expert_[expert].size());
-                for (size_t begin = 0; begin < maximum; begin += expert_rows_) {
-                    size_t count = 1, bucket = 0;
-                    while (count < std::min(maximum - begin, static_cast<size_t>(expert_rows_))) { count *= 2; ++bucket; }
-                    const auto rows = count * slots_count_;
-                    std::fill_n(source_scratch_.begin(), rows, 0);
-                    for (size_t row = 0; row < rows; ++row) {
-                        target_scratch_[row] = k * steps_ + static_cast<int64_t>(row);
-                        slot_scratch_[row] = static_cast<int32_t>(row / count);
-                    }
-                    for (size_t e = 0; e < group.size(); ++e) {
-                        const auto & pairs = by_expert_[group[e]];
-                        for (size_t row = begin; row < std::min(pairs.size(), begin + count); ++row) {
-                            const auto target = mapped[e] * count + row - begin;
-                            source_scratch_[target] = static_cast<int32_t>(pairs[row] / k);
-                            target_scratch_[target] = pairs[row];
-                        }
-                    }
-                    ggml_backend_tensor_set(source_rows_, source_scratch_.data(), 0, rows * sizeof(int32_t));
-                    ggml_backend_tensor_set(target_rows_, target_scratch_.data(), 0, rows * sizeof(int64_t));
-                    ggml_backend_tensor_set(slot_ids_, slot_scratch_.data(), 0, rows * sizeof(int32_t));
-                    compute(expert_graphs_[layer][bucket]);
-                }
-            }
-            compute(finish_);
-        }
-        compute(final_);
-    }
-
-    void run(const int32_t * ids) {
+    void run(const int32_t * ids, bool output_logits = true) {
         const int64_t offset = state_.processed();
         if (offset + steps_ > state_.capacity()) throw std::runtime_error("Nemotron-H cache capacity exceeded");
         ggml_backend_tensor_set(ids_, ids, 0, static_cast<size_t>(steps_) * sizeof(int32_t));
@@ -637,21 +486,22 @@ private:
             ggml_backend_tensor_set(slots_, slots_scratch_.data(), 0, slots_scratch_.size() * sizeof(int64_t));
             ggml_backend_tensor_set(mask_, mask_scratch_.data(), 0, mask_scratch_.size() * sizeof(ggml_fp16_t));
         }
-        if (!offload_graphs_.empty()) run_offload();
-        else if (core::compute_graph(execution_, graph_, plan_, "nemotron_transcribe.decoder") != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("Nemotron-H decoder graph execution failed");
+        if (weights_.experts->staged()) {
+            prepared_.compute(offload_sequence_);
+        } else {
+            const bool body_only = !output_logits && prefill_body_ != nullptr;
+            auto * graph = body_only ? prefill_body_ : graph_;
+            if (ggml_graph_n_nodes(graph) > 0) prepared_.compute(body_only ? body_id_ : 0);
         }
         state_.advance(steps_);
     }
 
+    modules::FeedForwardConfig shared_config_;
     core::ExecutionContext & execution_;
     DecoderState & state_;
     int64_t steps_;
     bool prompt_;
     int64_t hidden_size_;
-    Context context_;
-    Allocator allocator_;
-    core::HostGraphPlan plan_;
     ggml_cgraph * graph_ = nullptr;
     ggml_tensor * ids_ = nullptr;
     ggml_tensor * sequence_id_ = nullptr;
@@ -661,24 +511,17 @@ private:
     ggml_tensor * text_mask_ = nullptr;
     ggml_tensor * logits_ = nullptr;
     const Weights & weights_;
-    Context offload_inputs_;
-    Buffer offload_buffer_;
-    std::vector<ggml_cgraph *> offload_graphs_, layer_graphs_;
-    std::vector<std::vector<ggml_cgraph *>> expert_graphs_;
-    std::map<ggml_cgraph *, core::HostGraphPlan> offload_plans_;
-    ggml_cgraph * finish_ = nullptr, * final_ = nullptr;
-    ggml_tensor * hidden_ = nullptr, * x_ = nullptr, * shared_ = nullptr, * scales_ = nullptr;
-    ggml_tensor * routing_ids_ = nullptr, * expert_output_ = nullptr;
-    ggml_tensor * source_rows_ = nullptr, * target_rows_ = nullptr, * slot_ids_ = nullptr;
-    int64_t slots_count_ = 0, expert_rows_ = 0;
-    std::vector<float> routing_scratch_;
-    std::vector<std::vector<int32_t>> by_expert_;
-    std::vector<int32_t> source_scratch_, slot_scratch_;
-    std::vector<int64_t> target_scratch_;
+    std::shared_ptr<core::GraphWorkspace> workspace_;
+    size_t final_ = 0;
+    moe::MoePreparedGraph::SequenceId offload_sequence_{0};
+    ggml_tensor * x_ = nullptr, * shared_ = nullptr;
     std::vector<ggml_fp16_t> mask_scratch_;
     std::vector<int64_t> slots_scratch_;
     std::vector<float> audio_scratch_;
     std::vector<float> text_mask_scratch_;
+    ggml_cgraph * prefill_body_ = nullptr;
+    core::PreparedGraph::GraphId body_id_ = 0;
+    moe::MoePreparedGraph prepared_;
 };
 
 }  // namespace
@@ -701,17 +544,11 @@ struct NemotronHDecoderRuntime::Impl {
         if (!source_) throw std::runtime_error("Nemotron-H weights are missing");
         const auto & c = config_;
         const auto & s = *source_;
-        if (options.disk_experts) {
-            if (storage != assets::TensorStorageType::Native)
-                throw std::runtime_error("Nemotron-H disk_experts requires native weight storage");
-            if (c.block_pattern.find('E') == std::string::npos ||
-                options.expert_cache_size < c.experts_per_token || options.expert_cache_size > c.experts)
-                throw std::runtime_error("Nemotron-H expert cache must cover top-k and not exceed the expert count");
-            disk_store_ = std::make_unique<core::DiskExpertWeightStore>(source_->source_path(), options.pin_experts,
-                static_cast<size_t>(options.disk_expert_read_threads));
-            weights_.disk_store = disk_store_.get();
-        }
-        weights_.disk_groups.resize(c.block_pattern.size());
+        if (options.moe.residency == moe::Residency::Staged && c.block_pattern.find('E') == std::string::npos)
+            throw std::runtime_error("Nemotron-H expert cache must cover top-k and not exceed the expert count");
+        resources_ = std::make_unique<moe::MoeEngine>(execution_, store_, s, options.moe,
+            "nemotron_transcribe.decoder.host_experts", kWeightArenaBytes);
+        weights_.experts = resources_.get();
         const int64_t inner = c.mamba_heads * c.mamba_head_dim;
         const int64_t conv_dim = inner + 2 * c.mamba_groups * c.mamba_state_size;
         weights_.embedding = store_.load_tensor(s, "token_embd.weight", storage, {c.vocab_size, c.hidden_size}).tensor;
@@ -746,36 +583,34 @@ struct NemotronHDecoderRuntime::Impl {
                 layer.attention_out = store_.load_tensor(s, prefix + "attn_output.weight", storage,
                     {c.hidden_size, c.attention_heads * c.attention_head_dim}).tensor;
             } else {
-                layer.router = store_.load_f32_tensor(s, prefix + "ffn_gate_inp.weight", {c.experts, c.hidden_size}).tensor;
-                layer.router_bias = store_.load_f32_tensor(s, prefix + "exp_probs_b.bias", {c.experts}).tensor;
-                if (disk_store_) {
-                    if (s.require_metadata(prefix + "ffn_up_exps.weight").shape !=
-                            std::vector<int64_t>{c.experts, c.expert_width, expert_row_width(c.hidden_size, c.expert_row_alignment)} ||
-                        s.require_metadata(prefix + "ffn_down_exps.weight").shape !=
-                            std::vector<int64_t>{c.experts, c.hidden_size, expert_row_width(c.expert_width, c.expert_row_alignment)})
-                        throw std::runtime_error("Nemotron-H offloaded expert bank shape mismatch");
-                    const auto group = disk_store_->add_group(
-                        {prefix + "ffn_up_exps.weight", prefix + "ffn_down_exps.weight"},
-                        execution.backend(), options.expert_cache_size);
-                    weights_.disk_groups[i] = group;
-                    layer.experts_up = disk_store_->tensor(group, 0).tensor;
-                    layer.experts_down = disk_store_->tensor(group, 1).tensor;
-                } else {
-                    layer.experts_up = store_.load_tensor(s, prefix + "ffn_up_exps.weight", storage,
-                        {c.experts, c.expert_width, expert_row_width(c.hidden_size, c.expert_row_alignment)}).tensor;
-                    layer.experts_down = store_.load_tensor(s, prefix + "ffn_down_exps.weight", storage,
-                        {c.experts, c.hidden_size, expert_row_width(c.expert_width, c.expert_row_alignment)}).tensor;
-                }
-                layer.shared_up = store_.load_tensor(s, prefix + "ffn_up_shexp.weight", storage,
-                    {c.shared_expert_width, c.hidden_size}).tensor;
-                layer.shared_down = store_.load_tensor(s, prefix + "ffn_down_shexp.weight", storage,
-                    {c.hidden_size, c.shared_expert_width}).tensor;
+                moe::LayerBindings bindings;
+                bindings.router = store_.load_f32_tensor(s, prefix + "ffn_gate_inp.weight", {c.experts, c.hidden_size});
+                bindings.selection_bias = store_.load_f32_tensor(s, prefix + "exp_probs_b.bias", {c.experts});
+                bindings.experts = {
+                    {prefix + "ffn_up_exps.weight", prefix + "ffn_up_exps.weight",
+                        {c.experts, c.expert_width, expert_row_width(c.hidden_size, c.expert_row_alignment)}, storage},
+                    {prefix + "ffn_down_exps.weight", prefix + "ffn_down_exps.weight",
+                        {c.experts, c.hidden_size, expert_row_width(c.expert_width, c.expert_row_alignment)}, storage}};
+                bindings.experts.back().role = moe::ProjectionRole::Down;
+                moe::LayerMath math;
+                math.routing.experts = c.experts; math.routing.selected = c.experts_per_token;
+                math.routing.scoring = moe::Scoring::Sigmoid; math.routing.normalization = moe::Normalization::Clamp;
+                math.routing.denominator_epsilon = 6.103515625e-5F;
+                math.routing.scale = c.routed_scaling_factor; math.routing.precision = GGML_PREC_F32;
+                math.experts.activation = moe::ExpertActivation::ReluSquared;
+                layer.expert = resources_->register_layer(std::move(bindings), math);
+                auto & shared = layer.shared;
+                shared.fc1_weight = store_.load_tensor(s, prefix + "ffn_up_shexp.weight", storage,
+                    {c.shared_expert_width, c.hidden_size});
+                shared.fc2_weight = store_.load_tensor(s, prefix + "ffn_down_shexp.weight", storage,
+                    {c.hidden_size, c.shared_expert_width});
             }
             weights_.layers.push_back(layer);
         }
         store_.upload();
-        if (disk_store_) {
-            const auto stats = disk_store_->statistics();
+        resources_->finalize_weights();
+        if (resources_->staged()) {
+            const auto stats = resources_->statistics();
             debug::timing_log_scalar("nemotron_transcribe.decoder.expert_cache_mb", stats.buffer_bytes / (1024.0 * 1024.0));
             debug::timing_log_scalar("nemotron_transcribe.decoder.host_experts_mb", stats.host_buffer_bytes / (1024.0 * 1024.0));
         }
@@ -819,7 +654,7 @@ struct NemotronHDecoderRuntime::Impl {
         state_->reset();
         // Match the other offloaded MoE runtimes: a new request starts from
         // canonical slot placement, independent of the previous routing history.
-        if (disk_store_) disk_store_->invalidate_cache();
+        resources_->begin_generation();
         out.cache_capacity = state_->capacity();
         std::vector<int32_t> prompt = before;
         prompt.insert(prompt.end(), static_cast<size_t>(frames), 0);
@@ -832,8 +667,8 @@ struct NemotronHDecoderRuntime::Impl {
                 return out;
             }
             const auto count = std::min(c.prefill_batch_size, steps - offset);
-            auto & graph = prompt_graph(count);
-            graph.run_prompt(prompt, audio, static_cast<int64_t>(before.size()), frames, offset);
+            auto & graph = prompt_graph(count, offset + count == steps);
+            graph.run_prompt(prompt, audio, static_cast<int64_t>(before.size()), frames, offset, offset + count == steps);
             offset += count;
             out.processed_prompt_tokens = offset;
             if (offset == steps) logits = graph.logits();
@@ -852,6 +687,8 @@ struct NemotronHDecoderRuntime::Impl {
         std::mt19937 rng(seed);
         auto history = before;
         history.insert(history.end(), after.begin(), after.end());
+        std::optional<RepetitionGuard> repetition_guard;
+        if (options.repetition_guard) repetition_guard.emplace();
         for (int64_t i = 0; i < options.max_new_tokens; ++i) {
             if (options.cancelled && options.cancelled()) {
                 out.termination = TerminationReason::Cancelled;
@@ -867,6 +704,10 @@ struct NemotronHDecoderRuntime::Impl {
             out.token_ids.push_back(token);
             history.push_back(token);
             if (options.on_token) options.on_token(token);
+            if (repetition_guard && repetition_guard->push(token)) {
+                out.termination = TerminationReason::RepetitionDetected;
+                break;
+            }
             if (i + 1 < options.max_new_tokens) {
                 if (options.cancelled && options.cancelled()) {
                     out.termination = TerminationReason::Cancelled;
@@ -888,6 +729,7 @@ private:
         // one remainder shape and a single-token graph remain resident.
         tail_.reset();
         prefill_.reset();
+        cpu_body_prefill_.reset();
         decode_.reset();
         state_.reset();
         const int64_t capacity = std::min(config_.max_context, ((required + 127) / 128) * 128);
@@ -897,7 +739,12 @@ private:
         decode_ = std::move(decode);
     }
 
-    DecoderGraph & prompt_graph(int64_t count) {
+    DecoderGraph & prompt_graph(int64_t count, bool needs_logits) {
+        if (!resources_->config().cpu_layers.empty() && !resources_->staged() && !needs_logits) {
+            if (!cpu_body_prefill_ || cpu_body_prefill_->steps() != count)
+                cpu_body_prefill_ = std::make_unique<DecoderGraph>(config_, weights_, *state_, execution_, count, true, false);
+            return *cpu_body_prefill_;
+        }
         auto & slot = count == config_.prefill_batch_size ? prefill_ : tail_;
         if (!slot || slot->steps() != count) {
             slot = std::make_unique<DecoderGraph>(config_, weights_, *state_, execution_, count, true);
@@ -909,12 +756,13 @@ private:
     core::ExecutionContext & execution_;
     DecoderConfig config_;
     core::BackendWeightStore store_;
-    std::unique_ptr<core::DiskExpertWeightStore> disk_store_;
+    std::unique_ptr<moe::MoeEngine> resources_;
     Weights weights_;
     std::unique_ptr<DecoderState> state_;
     std::unique_ptr<DecoderGraph> decode_;
     std::unique_ptr<DecoderGraph> prefill_;
     std::unique_ptr<DecoderGraph> tail_;
+    std::unique_ptr<DecoderGraph> cpu_body_prefill_;
 };
 
 NemotronHDecoderRuntime::NemotronHDecoderRuntime(std::shared_ptr<const assets::TensorSource> source,

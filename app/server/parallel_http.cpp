@@ -1,3 +1,4 @@
+#include "unix_socket_listener.h"
 #include "parallel_http.h"
 
 // Transport framing copied from the legacy listener at 612c5e9f. The new
@@ -239,6 +240,7 @@ void set_send_timeout(SocketHandle socket, int timeout_ms) {
 // well as the encoding keeps every other endpoint's request handling bit-for-bit
 // unchanged, instead of silently altering how any chunked request is read.
 constexpr std::string_view kLiveTranscriptionPath = "/v1/audio/transcriptions/live";
+constexpr std::string_view kLiveTranscriptionDetailsPath = "/v1/audio/transcriptions/live/details";
 constexpr std::string_view kLiveSpeechPath = "/v1/audio/speech/live";
 
 // True only when the header names exactly one transfer-coding and that coding is
@@ -267,7 +269,8 @@ bool is_chunked_only(std::string_view value) {
 }
 
 bool wants_incremental_body(const HttpRequest & request) {
-    if (request.path != kLiveTranscriptionPath && request.path != kLiveSpeechPath) {
+    if (request.path != kLiveTranscriptionPath && request.path != kLiveTranscriptionDetailsPath &&
+        request.path != kLiveSpeechPath) {
         return false;
     }
     const auto it = request.headers.find("transfer-encoding");
@@ -999,12 +1002,21 @@ private:
 
 void serve_parallel_http(const std::string & host, int port, IHttpHandler & handler, ShutdownRequested shutdown_requested, uint64_t max_request_body_bytes) {
     SocketRuntime sockets;
-    auto listen_socket = bind_listen_socket(host, port);
-    std::cout << "audiocpp_server listening on http://" << host << ":" << port << "\n";
+    std::optional<UnixSocketListener> unix_listener;
+    UniqueSocket listen_socket;
+    if (host.compare(0, 5, "unix:") == 0) {
+        unix_listener.emplace(host.substr(5));
+        std::cout << "audiocpp_server listening on " << host << "\n";
+    } else {
+        listen_socket = bind_listen_socket(host, port);
+        std::cout << "audiocpp_server listening on http://" << host << ":" << port << "\n";
+    }
+    const SocketHandle listener = unix_listener
+        ? static_cast<SocketHandle>(unix_listener->get()) : listen_socket.get();
     OwnedHttpWorkers workers;
     while (!shutdown_requested()) {
         workers.reap();
-        if (!wait_for_client(listen_socket.get(), 250)) {
+        if (!wait_for_client(listener, 250)) {
             continue;
         }
         sockaddr_in client_addr{};
@@ -1014,7 +1026,7 @@ void serve_parallel_http(const std::string & host, int port, IHttpHandler & hand
         socklen_t client_len = sizeof(client_addr);
 #endif
         const SocketHandle client = accept(
-            listen_socket.get(),
+            listener,
             reinterpret_cast<sockaddr *>(&client_addr),
             &client_len);
         if (client == kInvalidSocket) {

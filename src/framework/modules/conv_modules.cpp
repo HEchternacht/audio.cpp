@@ -230,7 +230,8 @@ ggml_tensor * conv1d_pertap_gemm_channel_fast(
         out_channels);
     // accumulate-in-place GEMM only where the tensor-core mm kernel applies
     // (mirrors the Metal supports gate); otherwise keep the mul_mat + add chain
-    const bool use_acc = in_channels >= 64 && output_frames > 8;
+    const bool use_acc = ctx.backend_type == core::BackendType::Metal &&
+        in_channels >= 64 && output_frames > 8;
     ggml_tensor * acc = nullptr;
     for (int64_t tap = 0; tap < kernel_size; ++tap) {
         // columns[c, j] = input[tap * dilation + j, c]: contiguous column view of input_cf.
@@ -507,6 +508,9 @@ ggml_tensor * conv_transpose1d_col2im_channel_fast(
 }
 
 Conv1dModule::Conv1dModule(Conv1dConfig config) : config_(config) {
+    if (config_.per_tap && (config_.stride != 1 || config_.padding != 0 || config_.bf16_compute)) {
+        throw std::runtime_error("Conv1d per-tap lowering requires stride one, pre-padding and F32 compute");
+    }
     if (config_.in_channels <= 0 || config_.out_channels <= 0 || config_.kernel_size <= 0) {
         throw std::runtime_error("Conv1dConfig dimensions must be positive");
     }
@@ -583,7 +587,16 @@ core::TensorValue Conv1dModule::build(
     }
     const auto weight_contiguous = regular_conv_weight(ctx, weights.weight, "Conv1dModule");
     core::TensorValue output;
-    if (is_conv1d_pertap_fast_path_eligible(ctx, config_, input) &&
+    if (config_.per_tap) {
+        const auto weight_f32 = ensure_f32(ctx, weight_contiguous);
+        const auto batch_shape = core::TensorShape::from_dims({1, config_.out_channels, output_shape.dims[2]});
+        for (int64_t batch = 0; batch < input.shape.dims[0]; ++batch) {
+            const auto batch_input = view_batch_matrix(ctx, input_contiguous, batch,
+                config_.in_channels, input.shape.dims[2]);
+            const auto batch_output = build_conv1d_pertap_fast_path(ctx, config_, batch_input, weight_f32, batch_shape);
+            output = output.valid() ? ConcatModule({0}).build(ctx, output, batch_output) : batch_output;
+        }
+    } else if (is_conv1d_pertap_fast_path_eligible(ctx, config_, input) &&
         weight_contiguous.type == GGML_TYPE_F32) {
         output = build_conv1d_pertap_fast_path(ctx, config_, input_contiguous, weight_contiguous, output_shape);
     } else if (input.shape.dims[0] == 1) {
@@ -694,7 +707,8 @@ core::TensorValue Conv2dModule::build(
     const auto height = output_shape.dims[2];
     const auto width = output_shape.dims[3];
     if (config_.implicit_gemm && ctx.backend_type == core::BackendType::Metal &&
-        input.type == GGML_TYPE_F32 && weights.weight.type == GGML_TYPE_F32 &&
+        input.type == GGML_TYPE_F32 &&
+        (weights.weight.type == GGML_TYPE_F32 || weights.weight.type == GGML_TYPE_F16) &&
         config_.in_channels % 32 == 0 && !config_.cuda_cudnn) {
         auto * w = regular_conv_weight(ctx, weights.weight, "Conv2dModule").tensor;
         auto * result = ggml_conv_2d_direct(ctx.ggml, w, input.tensor,
@@ -815,7 +829,10 @@ core::TensorValue Conv2dModule::build(core::ModuleBuildContext & ctx,
     core::validate_last_dim(input, config_.in_channels, "input");
     auto canonical = TransposeModule({{0, 3, 1, 2}, 4}).build(ctx, input);
     canonical = core::ensure_backend_addressable_layout(ctx, canonical);
-    if (ctx.backend_type != core::BackendType::Metal || config_.cuda_cudnn || config_.metal_per_tap || config_.implicit_gemm) {
+    const bool native_layout = ctx.backend_type == core::BackendType::Metal ||
+        (config_.impl == Conv2dImpl::ChannelFast && ctx.backend_type == core::BackendType::Cpu &&
+         input.type == GGML_TYPE_F32 && weights.weight.type == GGML_TYPE_F32);
+    if (!native_layout || config_.cuda_cudnn || config_.metal_per_tap || config_.implicit_gemm) {
         auto output = build(ctx, canonical, weights);
         output = TransposeModule({{0, 2, 3, 1}, 4}).build(ctx, output);
         return core::ensure_backend_addressable_layout(ctx, output);
@@ -828,7 +845,7 @@ core::TensorValue Conv2dModule::build(core::ModuleBuildContext & ctx,
     }
     const auto x = ensure_f32(ctx, canonical);
     const auto w = regular_conv_weight(ctx, weights.weight, "Conv2dModule");
-    // Metal: emit channel-fast output directly instead of materializing BCHW.
+    // Emit channel-fast output directly instead of materializing BCHW.
     auto * columns = ggml_im2col(ctx.ggml, w.tensor, x.tensor,
         config_.stride_width, config_.stride_height, config_.padding_width, config_.padding_height,
         config_.dilation_width, config_.dilation_height, true, w.type);
@@ -1245,7 +1262,10 @@ core::TensorValue DepthwiseConv2dModule::build(core::ModuleBuildContext & ctx,
     if (!ctx.ggml) throw std::runtime_error("ModuleBuildContext.ggml is null");
     core::validate_rank_between(input, 4, 4, "input");
     core::validate_last_dim(input, config_.channels, "input");
-    if (ctx.backend_type != core::BackendType::Metal) {
+    const bool native_channels_last = ctx.backend_type == core::BackendType::Metal ||
+        (config_.impl == Conv2dImpl::ChannelFast && ctx.backend_type == core::BackendType::Cpu &&
+         input.type == GGML_TYPE_F32 && weights.weight.type == GGML_TYPE_F32);
+    if (!native_channels_last) {
         auto canonical = TransposeModule({{0, 3, 1, 2}, 4}).build(ctx, input);
         auto output = build(ctx, core::ensure_backend_addressable_layout(ctx, canonical), weights);
         output = TransposeModule({{0, 2, 3, 1}, 4}).build(ctx, output);
@@ -1259,7 +1279,7 @@ core::TensorValue DepthwiseConv2dModule::build(core::ModuleBuildContext & ctx,
     }
     const auto x = ensure_f32(ctx, core::ensure_backend_addressable_layout(ctx, input));
     auto * w = depthwise_conv2d_weight(ctx, weights.weight).tensor;
-    // Metal's channel-fast dispatch requires matching kernel-tap strides.
+    // Channel-fast dispatch requires matching kernel-tap strides.
     w = ggml_permute(ctx.ggml, ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, w, 2, 3, 1, 0)), 3, 2, 0, 1);
     auto * output = ggml_conv_2d_dw_direct(ctx.ggml, w, ggml_permute(ctx.ggml, x.tensor, 2, 0, 1, 3),
         config_.stride_width, config_.stride_height, config_.padding_width, config_.padding_height,

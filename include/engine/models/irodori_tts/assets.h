@@ -11,8 +11,26 @@
 
 namespace engine::models::irodori_tts {
 
+class IrodoriRfSamplerState;
+struct IrodoriRfSampleRequest;
+struct IrodoriRfSampleResult;
+struct IrodoriRfSampleTiming;
+
+struct IrodoriFlowImplementation {
+    bool interval_conditioning;
+    bool validate_rf_guidance;
+    int64_t default_inference_steps;
+    const char *sample_log;
+    IrodoriRfSampleResult (IrodoriRfSamplerState::*sample)(
+        const IrodoriRfSampleRequest &, IrodoriRfSampleTiming *);
+};
+
+extern const IrodoriFlowImplementation kIrodoriRfImplementation;
+extern const IrodoriFlowImplementation kIrodoriMfImplementation;
+const IrodoriFlowImplementation & require_irodori_flow_implementation(const std::string & parameterization);
+
 struct IrodoriModelConfig {
-    std::string flow_parameterization = "rf_velocity";
+    const IrodoriFlowImplementation *impl = &kIrodoriRfImplementation;
     int64_t latent_dim = 32;
     int64_t latent_patch_size = 1;
     int64_t model_dim = 1280;
@@ -26,6 +44,9 @@ struct IrodoriModelConfig {
     float dropout = 0.0F;
     int64_t text_vocab_size = 99574;
     std::string text_encoder_type = "scratch";
+    // Python's ModelConfig default. The v4 Small checkpoints set
+    // "sbintuitions/modernbert-ja-310m".
+    std::string text_tokenizer_repo = "sbintuitions/sarashina2.2-0.5b";
     bool text_add_bos = true;
     int64_t text_dim = 512;
     int64_t text_layers = 10;

@@ -7,9 +7,9 @@
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/lookup_modules.h"
 #include "engine/framework/modules/primitive_modules.h"
-#include "engine/framework/modules/recurrent_modules.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "unicode.h"
 
 #include <algorithm>
 #include <chrono>
@@ -77,6 +77,7 @@ ParakeetTDTDecoderRuntime::ParakeetTDTDecoderRuntime(
     engine::core::ExecutionContext& ec, size_t arena)
     : assets_(std::move(a)), weights_(std::move(w)), execution_context_(&ec), graph_arena_bytes_(arena) {
     if (!assets_ || !weights_) throw std::runtime_error("decoder requires assets/weights");
+    state_widths_ = weights_->decoder.predictor->state_widths();
 }
 ParakeetTDTDecoderRuntime::~ParakeetTDTDecoderRuntime() = default;
 void ParakeetTDTDecoderRuntime::prepare() { ensure_step_graph(); ensure_joint_graph(); }
@@ -91,7 +92,7 @@ void ParakeetTDTDecoderRuntime::ensure_step_graph() {
     g->ggml.reset(ggml_init(p));
     engine::core::ModuleBuildContext ctx{g->ggml.get(), "parakeet.decoder", execution_context_->backend_type()};
 
-    const bool resident_state =
+    const bool resident_state = dw.predictor->requires_resident_state() ||
         execution_context_->backend_type() == engine::core::BackendType::Vulkan ||
         execution_context_->backend_type() == engine::core::BackendType::Cuda;
     if (resident_state) {
@@ -105,8 +106,8 @@ void ParakeetTDTDecoderRuntime::ensure_step_graph() {
     g->token_id = engine::core::make_tensor(ctx, GGML_TYPE_I32, engine::core::TensorShape::from_dims({1}));
     g->enc_frame = engine::core::make_tensor(ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({1, cfg.encoder.hidden_size}));
     for (int64_t l = 0; l < cfg.decoder_layers; ++l) {
-        g->h_in.push_back(engine::core::make_tensor(state_ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({1, cfg.decoder_hidden_size})));
-        g->c_in.push_back(engine::core::make_tensor(state_ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({1, cfg.decoder_hidden_size})));
+        g->h_in.push_back(engine::core::make_tensor(state_ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({1, state_widths_[0]})));
+        g->c_in.push_back(engine::core::make_tensor(state_ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({1, state_widths_[1]})));
     }
     if (resident_state) {
         g->resident_pred_cache = engine::core::make_tensor(state_ctx, GGML_TYPE_F32,
@@ -120,11 +121,10 @@ void ParakeetTDTDecoderRuntime::ensure_step_graph() {
 
     auto h = engine::modules::EmbeddingModule({cfg.vocab_size, cfg.decoder_hidden_size}).build(ctx, g->token_id, dw.embedding);
     h = engine::core::reshape_tensor(ctx, h, engine::core::TensorShape::from_dims({1, cfg.decoder_hidden_size}));
-    for (int64_t l = 0; l < cfg.decoder_layers; ++l) {
-        auto out = engine::modules::LSTMCellModule({cfg.decoder_hidden_size, cfg.decoder_hidden_size})
-                       .build(ctx, h, g->h_in[static_cast<size_t>(l)], g->c_in[static_cast<size_t>(l)], dw.lstm_layers[static_cast<size_t>(l)]);
-        g->h_out.push_back(out.hidden); g->c_out.push_back(out.cell); h = g->h_out.back();
-    }
+    auto prediction = dw.predictor->build(ctx, h, g->h_in, g->c_in);
+    h = prediction.hidden;
+    g->h_out = std::move(prediction.recurrent);
+    g->c_out = std::move(prediction.auxiliary);
     auto pred = engine::modules::LinearModule({cfg.decoder_hidden_size, cfg.decoder_hidden_size, true}).build(ctx, h, dw.decoder_projector);
     g->pred_cache = pred;
     auto proj_enc = engine::modules::LinearModule({cfg.encoder.hidden_size, cfg.decoder_hidden_size, true}).build(ctx, g->enc_frame, dw.joint_enc);
@@ -157,11 +157,11 @@ void ParakeetTDTDecoderRuntime::ensure_step_graph() {
 
     size_t vt = static_cast<size_t>(cfg.vocab_size + cfg.durations.size());
     logits_scratch_.assign(vt, 0.f);
-    hidden_scratch_.assign(static_cast<size_t>(cfg.decoder_layers * cfg.decoder_hidden_size), 0.f);
-    cell_scratch_.assign(static_cast<size_t>(cfg.decoder_layers * cfg.decoder_hidden_size), 0.f);
+    hidden_scratch_.assign(static_cast<size_t>(cfg.decoder_layers * state_widths_[0]), 0.f);
+    cell_scratch_.assign(static_cast<size_t>(cfg.decoder_layers * state_widths_[1]), 0.f);
     decoder_cache_scratch_.assign(static_cast<size_t>(cfg.decoder_hidden_size), 0.f);
-    hidden_read_scratch_.assign(static_cast<size_t>(cfg.decoder_hidden_size), 0.f);
-    cell_read_scratch_.assign(static_cast<size_t>(cfg.decoder_hidden_size), 0.f);
+    hidden_read_scratch_.assign(static_cast<size_t>(state_widths_[0]), 0.f);
+    cell_read_scratch_.assign(static_cast<size_t>(state_widths_[1]), 0.f);
     step_graph_ = std::move(g);
     debug::timing_log_scalar("parakeet.decoder.graph_build_ms", engine::debug::elapsed_ms(t0, Clock::now()));
 }
@@ -213,20 +213,22 @@ int32_t ParakeetTDTDecoderRuntime::run_step(int32_t tok, const float* enc, bool 
         engine::core::write_tensor_i32(g.token_id, &tok, 1);
         engine::core::write_tensor_f32(g.enc_frame, enc, static_cast<size_t>(cfg.encoder.hidden_size));
         for (int64_t l = 0; !g.state_buffer && l < cfg.decoder_layers; ++l) {
-            size_t off = static_cast<size_t>(l * cfg.decoder_hidden_size);
-            engine::core::write_tensor_f32(g.h_in[static_cast<size_t>(l)], hidden_scratch_.data() + off, static_cast<size_t>(cfg.decoder_hidden_size));
-            engine::core::write_tensor_f32(g.c_in[static_cast<size_t>(l)], cell_scratch_.data() + off, static_cast<size_t>(cfg.decoder_hidden_size));
+            const auto h_off = static_cast<size_t>(l * state_widths_[0]);
+            const auto c_off = static_cast<size_t>(l * state_widths_[1]);
+            engine::core::write_tensor_f32(g.h_in[static_cast<size_t>(l)], hidden_scratch_.data() + h_off, static_cast<size_t>(state_widths_[0]));
+            engine::core::write_tensor_f32(g.c_in[static_cast<size_t>(l)], cell_scratch_.data() + c_off, static_cast<size_t>(state_widths_[1]));
         }
         if (engine::core::compute_graph(*execution_context_, g.graph, g.plan, "Parakeet step") != GGML_STATUS_SUCCESS)
             throw std::runtime_error("step compute failed");
         engine::core::read_tensor_f32_into(g.logits.tensor, logits_scratch_);
         if (!g.state_buffer) engine::core::read_tensor_f32_into(g.pred_cache.tensor, decoder_cache_scratch_);
         for (int64_t l = 0; !g.state_buffer && l < cfg.decoder_layers; ++l) {
-            size_t off = static_cast<size_t>(l * cfg.decoder_hidden_size);
+            const auto h_off = static_cast<size_t>(l * state_widths_[0]);
+            const auto c_off = static_cast<size_t>(l * state_widths_[1]);
             engine::core::read_tensor_f32_into(g.h_out[static_cast<size_t>(l)].tensor, hidden_read_scratch_);
-            std::copy(hidden_read_scratch_.begin(), hidden_read_scratch_.end(), hidden_scratch_.begin() + static_cast<std::ptrdiff_t>(off));
+            std::copy(hidden_read_scratch_.begin(), hidden_read_scratch_.end(), hidden_scratch_.begin() + static_cast<std::ptrdiff_t>(h_off));
             engine::core::read_tensor_f32_into(g.c_out[static_cast<size_t>(l)].tensor, cell_read_scratch_);
-            std::copy(cell_read_scratch_.begin(), cell_read_scratch_.end(), cell_scratch_.begin() + static_cast<std::ptrdiff_t>(off));
+            std::copy(cell_read_scratch_.begin(), cell_read_scratch_.end(), cell_scratch_.begin() + static_cast<std::ptrdiff_t>(c_off));
         }
     } else {
         return run_joint_step(enc, out_dur_id);
@@ -257,7 +259,9 @@ std::vector<runtime::WordTimestamp> ParakeetTDTDecoderRuntime::build_word_timest
     const std::vector<int32_t>& frame_indices,
     const std::vector<int32_t>& durs,
     int64_t audio_end_frame,
-    int64_t audio_end_sample) const {
+    int64_t audio_end_sample,
+    ParakeetWordEnd word_end,
+    std::vector<size_t> * word_token_ends) const {
     std::vector<runtime::WordTimestamp> out;
     const int64_t spf = assets_->config.frontend.hop_length * assets_->config.encoder.subsampling_factor;
     const size_t count = std::min({ids.size(), frame_indices.size(), durs.size()});
@@ -265,6 +269,7 @@ std::vector<runtime::WordTimestamp> ParakeetTDTDecoderRuntime::build_word_timest
 
     if (assets_->config.word_timestamp_mode == "token_duration") {
         std::vector<TimestampPiece> pieces;
+        std::vector<size_t> piece_token_ends;
         pieces.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             const auto tid = ids[i];
@@ -282,17 +287,33 @@ std::vector<runtime::WordTimestamp> ParakeetTDTDecoderRuntime::build_word_timest
             pieces.push_back({std::move(text), frame_indices[i] * spf,
                               std::max<int32_t>(durs[i], 0) * spf,
                               std::binary_search(punctuation.begin(), punctuation.end(), tid)});
+            if (word_end == ParakeetWordEnd::TokenDuration && pieces.size() > 1 && pieces.back().punctuation) {
+                // NeMo TDT: delayed punctuation has zero duration at the previous token end.
+                auto & piece = pieces.back();
+                const auto & previous = pieces[pieces.size() - 2];
+                piece.start_sample = previous.start_sample + previous.duration_samples;
+                piece.duration_samples = 0;
+            }
+            if (word_token_ends) piece_token_ends.push_back(i + 1);
         }
-        return token_duration_word_timestamps(
-            pieces, audio_end_sample >= 0 ? audio_end_sample : audio_end_frame * spf);
+        auto words = token_duration_word_timestamps(
+            pieces, audio_end_sample >= 0 ? audio_end_sample : audio_end_frame * spf,
+            word_token_ends);
+        if (word_token_ends) {
+            for (auto & end : *word_token_ends) end = piece_token_ends.at(end - 1);
+        }
+        return words;
     }
 
-    std::string current_word;
+    std::vector<int32_t> current_word_ids;
     int64_t current_start_frame = 0;
     int64_t current_natural_end_frame = 0;
+    size_t current_token_end = 0;
+    int64_t previous_token_end_frame = 0;
+    bool has_previous_token = false;
 
     auto flush_word = [&](int64_t boundary_frame) {
-        if (current_word.empty()) return;
+        if (current_word_ids.empty()) return;
         const int64_t end_frame = std::clamp(
             boundary_frame,
             current_start_frame,
@@ -300,10 +321,12 @@ std::vector<runtime::WordTimestamp> ParakeetTDTDecoderRuntime::build_word_timest
         runtime::WordTimestamp ts;
         ts.span.start_sample = current_start_frame * spf;
         ts.span.end_sample = end_frame * spf;
-        ts.word = std::move(current_word);
+        // Decode together so byte-fallback pieces form valid UTF-8.
+        ts.word = assets_->tokenizer->decode_ids(current_word_ids);
         ts.confidence = 0.f;
         out.push_back(std::move(ts));
-        current_word.clear();
+        if (word_token_ends) word_token_ends->push_back(current_token_end);
+        current_word_ids.clear();
     };
 
     for (size_t i = 0; i < count; ++i) {
@@ -319,28 +342,43 @@ std::vector<runtime::WordTimestamp> ParakeetTDTDecoderRuntime::build_word_timest
         }
         if (piece.empty()) continue;
 
-        const int64_t token_start = std::clamp<int64_t>(
+        int64_t token_start = std::clamp<int64_t>(
             frame_indices[i],
             0,
             audio_end_frame);
-        const int64_t token_end = std::clamp<int64_t>(
-            frame_indices[i] + std::max<int32_t>(durs[i], 1),
+        int64_t token_end = std::clamp<int64_t>(
+            frame_indices[i] + std::max<int32_t>(
+                durs[i], word_end == ParakeetWordEnd::TokenDuration ? 0 : 1),
             token_start,
             audio_end_frame);
 
-        if (starts_word && !current_word.empty()) {
+        bool punctuation = false;
+        if (word_end == ParakeetWordEnd::TokenDuration) {
+            size_t offset = 0;
+            punctuation = unicode_cpt_flags_from_cpt(unicode_cpt_from_utf8(piece, offset)).is_punctuation;
+            if (punctuation && has_previous_token) {
+                // Match NeMo's _refine_timestamps_tdt before forming words or selecting midpoints.
+                token_start = token_end = previous_token_end_frame;
+            }
+            previous_token_end_frame = token_end;
+            has_previous_token = true;
+        }
+
+        if (starts_word && !punctuation && !current_word_ids.empty()) {
             // A word ends at the emission boundary of the next word. This
             // keeps adjacent spans non-overlapping even when a token predicts
             // a longer duration than the next observed boundary.
-            flush_word(token_start);
+            flush_word(word_end == ParakeetWordEnd::TokenDuration
+                ? current_natural_end_frame : token_start);
         }
-        if (current_word.empty()) {
+        if (current_word_ids.empty()) {
             current_start_frame = token_start;
             current_natural_end_frame = token_end;
         } else {
             current_natural_end_frame = std::max(current_natural_end_frame, token_end);
         }
-        current_word += piece;
+        current_word_ids.push_back(tid);
+        current_token_end = i + 1;
     }
     flush_word(std::max(current_natural_end_frame, current_start_frame));
     return out;
@@ -350,8 +388,8 @@ void ParakeetTDTDecoderRuntime::reset_state() {
     hotword_state_ = 0;
     hotwords_.reset();
     const auto& cfg = assets_->config;
-    hidden_scratch_.assign(static_cast<size_t>(cfg.decoder_layers * cfg.decoder_hidden_size), 0.f);
-    cell_scratch_.assign(static_cast<size_t>(cfg.decoder_layers * cfg.decoder_hidden_size), 0.f);
+    hidden_scratch_.assign(static_cast<size_t>(cfg.decoder_layers * state_widths_[0]), 0.f);
+    cell_scratch_.assign(static_cast<size_t>(cfg.decoder_layers * state_widths_[1]), 0.f);
     decoder_cache_scratch_.assign(static_cast<size_t>(cfg.decoder_hidden_size), 0.f);
     if (step_graph_ && step_graph_->state_buffer) {
         ggml_backend_buffer_clear(step_graph_->state_buffer, 0);
@@ -452,7 +490,9 @@ ParakeetDecodedText ParakeetTDTDecoderRuntime::format_tokens(
         out.token_frame_indices,
         out.durations,
         audio_end_frame,
-        opts.audio_end_sample);
+        opts.audio_end_sample,
+        opts.word_end,
+        opts.word_end == ParakeetWordEnd::TokenDuration ? &out.word_token_ends : nullptr);
     return out;
 }
 

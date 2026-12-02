@@ -1,3 +1,4 @@
+#include "engine/framework/runtime/moe_options.h"
 #include "engine/community_models/nemotron_transcribe/session.h"
 
 #include "engine/community_models/nemotron_transcribe/assets.h"
@@ -9,6 +10,7 @@
 #include "engine/framework/runtime/spec_backed_model.h"
 
 #include <algorithm>
+#include <mutex>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -40,17 +42,39 @@ int bounded_option(const runtime::SessionOptions & options, const char * key, in
     return static_cast<int>(value);
 }
 
+}  // namespace
+
 std::string language_name(const std::string & value) {
     static const std::map<std::string, std::string> names = {
         {"en", "English"}, {"zh", "Chinese"}, {"ja", "Japanese"}, {"es", "Spanish"},
         {"fr", "French"}, {"de", "German"}, {"it", "Italian"}, {"pt", "Portuguese"},
         {"ko", "Korean"}, {"ru", "Russian"}, {"ar", "Arabic"}, {"hi", "Hindi"},
         {"nl", "Dutch"}, {"pl", "Polish"}, {"uk", "Ukrainian"}, {"vi", "Vietnamese"},
-        {"th", "Thai"}, {"id", "Indonesian"}, {"tr", "Turkish"}, {"fa", "Persian"}};
-    const auto found = names.find(value);
+        {"th", "Thai"}, {"id", "Indonesian"}, {"tr", "Turkish"}, {"fa", "Persian"},
+        {"hy", "Armenian"}, {"nn", "Norwegian"}, {"nb", "Norwegian"}, {"no", "Norwegian"},
+        {"bg", "Bulgarian"}, {"hr", "Croatian"}, {"cs", "Czech"}, {"da", "Danish"},
+        {"et", "Estonian"}, {"fi", "Finnish"}, {"el", "Greek"}, {"he", "Hebrew"},
+        {"hu", "Hungarian"}, {"lv", "Latvian"}, {"lt", "Lithuanian"}, {"mt", "Maltese"},
+        {"ta", "Tamil"}, {"bn", "Bengali"}, {"ro", "Romanian"}, {"sk", "Slovak"},
+        {"sl", "Slovenian"}, {"sv", "Swedish"}, {"tl", "Filipino"}, {"fil", "Filipino"}};
+    // Match the reference's short and regional language tags, retaining custom names.
+    const auto first = value.find_first_not_of(" \t\r\n\f\v");
+    if (first == std::string::npos) return value;
+    auto normalized = value.substr(first, value.find_last_not_of(" \t\r\n\f\v") - first + 1);
+    for (auto & character : normalized) {
+        if (character >= 'A' && character <= 'Z') character += 'a' - 'A';
+        if (character == '_') character = '-';
+    }
+    const auto separator = normalized.find('-');
+    if (separator != std::string::npos) {
+        if (normalized.find('-', separator + 1) != std::string::npos) return value;
+        normalized.resize(separator);
+    }
+    const auto found = names.find(normalized);
     return found == names.end() ? value : found->second;
 }
 
+namespace {
 runtime::TimeSpan span(double start, double end, const runtime::AudioBuffer & audio) {
     const auto count = static_cast<int64_t>(audio.samples.size() / static_cast<size_t>(audio.channels));
     return {std::clamp<int64_t>(std::llround(start * audio.sample_rate), 0, count),
@@ -62,6 +86,7 @@ const char * termination_name(TerminationReason reason) {
         case TerminationReason::StopToken: return "end_of_turn";
         case TerminationReason::TokenLimit: return "token_limit";
         case TerminationReason::Cancelled: return "cancelled";
+        case TerminationReason::RepetitionDetected: return "repetition_detected";
     }
     return "unknown";
 }
@@ -112,14 +137,9 @@ public:
         const auto storage = transcribe_weight_type(
             runtime::find_option(options.options, {"nemotron_transcribe.weight_type"}).value_or("native"));
         DecoderOptions decoder_options;
-        decoder_options.disk_experts = runtime::parse_bool_option(runtime::find_option(options.options,
-            {"nemotron_transcribe.disk_experts"}).value_or("false"), "nemotron_transcribe.disk_experts");
-        decoder_options.pin_experts = runtime::parse_bool_option(runtime::find_option(options.options,
-            {"nemotron_transcribe.pin_experts"}).value_or("false"), "nemotron_transcribe.pin_experts");
-        decoder_options.expert_cache_size = runtime::parse_positive_i64_option(options.options,
-            {"nemotron_transcribe.expert_cache_size"}, 8);
-        decoder_options.disk_expert_read_threads = bounded_option(options,
-            "nemotron_transcribe.disk_expert_read_threads", 4, 1, 64);
+        decoder_options.moe = runtime::resolve_moe_options(options.options, "nemotron_transcribe",
+            decoder_options.moe, static_cast<size_t>(std::count(decoder_config.block_pattern.begin(),
+                decoder_config.block_pattern.end(), 'E')));
         encoder_ = std::make_unique<ParallelExpertEncoder>(execution_context(), *assets_->encoder_weights, encoder_config, storage);
         decoder_ = std::make_unique<NemotronHDecoderRuntime>(assets_->decoder_weights, execution_context(), decoder_config, storage, decoder_options);
         assets_->decoder_weights->release_storage();
@@ -131,12 +151,16 @@ public:
     runtime::RunMode run_mode() const override { return task_.mode; }
 
     void prepare(const runtime::SessionPreparationRequest & request) override {
+        std::unique_lock<std::mutex> execution(request_mutex_, std::try_to_lock);
+        if (!execution.owns_lock()) throw std::runtime_error("overlapping requests on this model session are not supported");
         if (!request.audio || request.audio->sample_rate <= 0 || request.audio->channels <= 0)
             throw runtime::InvalidRequestError("Nemotron Transcribe requires a valid audio format");
         mark_prepared();
     }
 
     runtime::TaskResult run(const runtime::TaskRequest & request) override {
+        std::unique_lock<std::mutex> execution(request_mutex_, std::try_to_lock);
+        if (!execution.owns_lock()) throw std::runtime_error("overlapping requests on this model session are not supported");
         require_prepared("Nemotron Transcribe run");
         if (!request.audio_input) throw runtime::InvalidRequestError("Nemotron Transcribe requires audio");
         const auto & audio = *request.audio_input;
@@ -183,6 +207,7 @@ public:
             generation.max_new_tokens = runtime::parse_positive_i64_option(request.options, {"max_tokens"},
                 assets_->max_new_tokens > 0 ? assets_->max_new_tokens : duration_budget);
             generation.do_sample = flag(request.options, "do_sample");
+            generation.repetition_guard = flag(request.options, "repetition_guard");
             generation.temperature = runtime::parse_finite_float_option(request.options, {"temperature"}).value_or(1.0F);
             generation.top_k = runtime::parse_i64_option(request.options, {"top_k"}).value_or(0);
             generation.top_p = runtime::parse_finite_float_option(request.options, {"top_p"}).value_or(1.0F);
@@ -224,7 +249,7 @@ public:
             throw runtime::CapacityError("Nemotron Transcribe prompt, audio and output budget exceed max_context");
         const auto frontend_ms = debug::elapsed_ms(start);
         auto stage = std::chrono::steady_clock::now();
-        const auto encoded = encoder_->encode(features);
+        const auto encoded = encoder_->encode(features, {}, word_times);
         const auto encoder_ms = debug::elapsed_ms(stage);
         stage = std::chrono::steady_clock::now();
         const auto generated = decoder_->generate(prompt.before_audio, encoded.audio_embeddings,
@@ -304,12 +329,15 @@ public:
                         "speaker_" + std::to_string(segment.speaker), 0.0F, ""});
             }
         }
-        report.emplace("wall_ms", json::Value::make_number(debug::elapsed_ms(start)));
+        const auto wall_ms = debug::elapsed_ms(start);
+        report.emplace("wall_ms", json::Value::make_number(wall_ms));
         result.custom_schema_output = runtime::CustomSchemaOutput{
             "nemotron_transcribe.result.v1", json::Value::make_object(std::move(report))};
+        engine::debug::timing_log_scalar("session.wall_ms", wall_ms);
         return result;
     }
 private:
+    std::mutex request_mutex_;
     runtime::TaskSpec task_;
     std::shared_ptr<const TranscribeAssets> assets_;
     std::shared_ptr<const model_spec::ModelContract> contract_;
@@ -331,10 +359,11 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_nemotron_transcribe_loader() {
         const auto assets = load_transcribe_assets(path);
         const auto storage = transcribe_weight_type(
             runtime::find_option(options, {"nemotron_transcribe.weight_type"}).value_or("native"));
-        const bool offload = runtime::parse_bool_option(runtime::find_option(options,
-            {"nemotron_transcribe.disk_experts"}).value_or("false"), "nemotron_transcribe.disk_experts");
-        const auto slots = offload ? runtime::parse_positive_i64_option(options,
-            {"nemotron_transcribe.expert_cache_size"}, 8) : 0;
+        const auto policy = runtime::resolve_moe_options(options, "nemotron_transcribe",
+            DecoderOptions{}.moe, static_cast<size_t>(std::count(assets->decoder.block_pattern.begin(),
+                assets->decoder.block_pattern.end(), 'E')));
+        const bool offload = policy.residency == moe::Residency::Staged;
+        const auto slots = offload ? policy.cache_slots : 0;
         runtime::ModelResourcePlan plan;
         // Report both files so the host does not price the compressed decoder
         // again. A storage override can expand it far beyond its file size.
