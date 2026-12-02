@@ -39,10 +39,17 @@ audiocpp_cli --task tts --family qwen3_tts --model models/Qwen3-TTS-12Hz-1.7B-Ba
 
 Qwen3 CustomVoice uses speaker ids packaged with the model. Use `--request-option voice_id=Vivian` to select one; legacy `--speaker Vivian` remains accepted. Examples use `Vivian` and `Ryan`.
 
+CustomVoice ships in two sizes, `Qwen3-TTS-12Hz-1.7B-CustomVoice` and
+`Qwen3-TTS-12Hz-0.6B-CustomVoice`. Both package the same nine speakers
+(`aiden`, `dylan`, `eric`, `ono_anna`, `ryan`, `serena`, `sohee`, `uncle_fu`,
+`vivian`) and accept the same options; the 0.6B checkpoint only shrinks the
+talker. The variant is read from the checkpoint `config.json`, so the commands
+below work unchanged after swapping the model directory.
+
 | Field | Value |
 |---|---|
 | Family | `qwen3_tts` |
-| Model directory | `models/Qwen3-TTS-12Hz-1.7B-CustomVoice` |
+| Model directory | `models/Qwen3-TTS-12Hz-1.7B-CustomVoice` or `models/Qwen3-TTS-12Hz-0.6B-CustomVoice` |
 | Task | `tts` |
 | Modes | `offline`, `streaming` |
 | Voice input | Built-in speaker id through `--speaker` |
@@ -51,6 +58,15 @@ Qwen3 CustomVoice uses speaker ids packaged with the model. Use `--request-optio
 
 ```bash
 audiocpp_cli --task tts --family qwen3_tts --model models/Qwen3-TTS-12Hz-1.7B-CustomVoice --backend cuda --text "Hello from a custom voice." --speaker Vivian --instruct "Very happy." --out out.wav
+```
+
+The 0.6B checkpoint installs as a standalone GGUF (`qwen3_tts_0_6b_customvoice_q8_0`
+or `qwen3_tts_0_6b_customvoice_bf16`) or as the original safetensors
+(`qwen3_tts_0_6b_customvoice_safetensors`) and runs through the same command:
+
+```bash
+python3 tools/model_manager_v2.py install qwen3_tts_0_6b_customvoice_q8_0 --models-root models
+audiocpp_cli --task tts --family qwen3_tts --model models/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF/qwen3-tts-12hz-0.6b-customvoice-q8_0.gguf --backend cuda --text "Hello from a custom voice." --speaker Ryan --out out.wav
 ```
 
 ### Common Options (use directly)
@@ -169,6 +185,7 @@ In server configs, put the same keys and values in the model's `session_options`
 | `qwen3_tts.lora_scale` | finite float | `1` | Strength multiplier applied after the adapter's alpha/r scaling. Speaker embedding replacements are not scaled. |
 | `qwen3_tts.perf_mode` | `off`, `flash_attention`, `cuda_perf` | `off` | Preset. `off` keeps normal defaults; `flash_attention` selects flash attention. `cuda_perf` also selects packing, optimized cache writes, F16 KV and convolution weights, stateful streaming decoding, and KV alignment 256. Explicit options override the preset. |
 | `qwen3_tts.attention` | `mixed`, `auto`, `eager`, `flash` | `mixed` | `mixed` uses manual prefill and contiguous-K/V flash cached decoding for the talker and code predictor, with eager speech tokenization. `auto` uses the shared backend policy; `eager` disables flash; `flash` uses flash with K/V views. Explicit values override the preset; `cuda_perf` selects `flash`. |
+| `qwen3_tts.activation_type` | `f32`, `bf16` | `f32` | `bf16` applies reference-style BF16 activation rounding to text projection, talker and code predictor. Weight storage is unchanged. Independent of `perf_mode`; may change the designed voice and does not guarantee token parity with PyTorch or Flash Attention 2. Validated on CUDA. |
 | `qwen3_tts.packed_projections` | bool | `false`; `true` with `cuda_perf` | Pack QKV and gate/up projections in the talker and code predictor without changing weight dtype. |
 | `qwen3_tts.kv_cache_write` | `standard`, `optimized` | `standard`; `optimized` with `cuda_perf` | Optimized cache views and I64 indices allow backend fusion where supported; no CUDA-version requirement. |
 | `qwen3_tts.kv_cache_type` | `f32`, `f16` | `f32`; `f16` with `cuda_perf` | Talker and code-predictor KV storage. F16 reduces cache memory and may change numerical results. Explicit values override the preset. |

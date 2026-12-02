@@ -186,11 +186,14 @@ runtime::TaskResult AukSession::run(const runtime::TaskRequest & request) {
         throw runtime::InvalidRequestError("AuK cached artifacts are not supported");
     }
     const runtime::AudioBuffer * reference_input = request.audio_input ? &*request.audio_input : nullptr;
-    if (request.voice) {
+    const auto * style = request.voice && request.voice->style ? &*request.voice->style : nullptr;
+    const bool unsupported_style = style &&
+        (style->language || style->emotion || style->pitch_shift || style->energy_scale || !style->tags.empty());
+    if (request.voice && (request.voice->speaker || unsupported_style)) {
         if (task_.task == runtime::VoiceTaskKind::AudioGeneration) {
             throw std::runtime_error("AuK audio editing takes its source in audio_input, not a voice reference");
         }
-        if (request.voice->style || !request.voice->speaker || request.voice->speaker->cached_voice_id ||
+        if (unsupported_style || !request.voice->speaker || request.voice->speaker->cached_voice_id ||
             !request.voice->speaker->audio) {
             throw std::runtime_error("AuK voice conditioning requires speaker audio; cached voices and style fields are unsupported");
         }
@@ -345,6 +348,24 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_auk_loader() {
     class Loader final : public runtime::IVoiceModelLoader {
     public:
         std::string family() const override { return "auk"; }
+        runtime::PackageLoadTarget resolve_package_load(const assets::ModelPackage & package) const override {
+            runtime::PackageLoadTarget out{"auk", package.root, {}, {}};
+            if (package.format == "gguf") {
+                for (const auto & file : package.files) {
+                    if (file.extension() != ".gguf") continue;
+                    const auto name = file.filename().string();
+                    if (name.rfind("auk-base-", 0) == 0 || name.rfind("auk-flash-", 0) == 0) {
+                        out.session_options.emplace("auk.model_gguf", file.generic_string());
+                        out.session_options.emplace("auk.variant", name.rfind("auk-flash-", 0) == 0 ? "flash" : "base");
+                    } else if (name.rfind("qwen2.5-omni-3b-", 0) == 0) {
+                        out.session_options.emplace("auk.qwen_gguf", file.generic_string());
+                    } else if (name.rfind("auk-vae-", 0) == 0) {
+                        out.session_options.emplace("auk.vae_gguf", file.generic_string());
+                    }
+                }
+            }
+            return out;
+        }
         bool can_load(const runtime::ModelLoadRequest & request) const override {
             if (request.family_hint && *request.family_hint != "auk") return false;
             try {

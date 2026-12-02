@@ -11,13 +11,14 @@ refer to entries in your server config, with the task/mode required by the route
 
 - [Readiness](#get-health) and [model discovery / available options](#get-v1models)
 - [Speech generation, voice references, and streamed audio](#post-v1audiospeech)
-- [Transcription](#post-v1audiotranscriptions) and [timestamps / speaker details](#post-v1audiotranscriptionsdetails)
+- [Transcription](#post-v1audiotranscriptions) and [timestamps / speaker details](#post-v1audiotranscriptionsdetails), [streamed](#streaming-details)
 - [Native transcription batches](#post-v1batchestranscriptions)
 - [Forced alignment](#post-v1audioalignments)
-- [Live PCM transcription and deployment requirements](#post-v1audiotranscriptionslive)
+- [Live PCM transcription and deployment requirements](#post-v1audiotranscriptionslive), [with details](#post-v1audiotranscriptionslivedetails)
 - [Voice discovery](#get-v1audiovoicesmodelid)
 - [Generic tasks and artifacts](#post-v1tasksrun)
 - [Generic streaming](#post-v1tasksstream) and [native batches](#post-v1tasksbatch)
+- [Streaming recipes](#post-v1recipesrun)
 - [Unload selected models](#post-v1tasksunload_models) or [all models](#post-v1tasksunload_all_models)
 
 ## `GET /health`
@@ -144,7 +145,7 @@ Some versions of the optional `mp3_encode` frontend reject `response_format=pcm`
 before the core handler. If this example returns that frontend error, use a
 server built without that module for PCM streaming.
 
-`POST /v1/audio/speech/live` is the live-ingest variant for speech-to-speech models: the request body is raw PCM sent with `Transfer-Encoding: chunked`, and the response can emit audio while the input stream is still open. `input` is the text a text-to-speech model speaks and is required for it. A speech-to-speech or voice-conversion entry (task `s2s`, `vc` or `svc`) takes it as an optional prompt, such as PersonaPlex's persona prompt or LFM2.5-Audio's system prompt, and without it the model uses its default. The route's `speech.audio.done` timing reports `ttft_ms` only when first output audio occurs after the input stream ends. If output audio starts before the input stream closes, `ttft_ms` is `null`, `first_audio_before_input_end=true`, and `overlap_ms` reports how much earlier the first output arrived. `request_start_to_first_audio_ms` is also included for transport diagnostics.
+`POST /v1/audio/speech/live` is the live-ingest variant for speech-to-speech models: the request body is raw PCM sent with `Transfer-Encoding: chunked`, and the response can emit audio while the input stream is still open. `input` is the text a text-to-speech model speaks and is required for it. A speech-to-speech or voice-conversion entry (task `s2s`, `vc` or `svc`) takes it as an optional prompt, such as PersonaPlex's persona prompt or the system prompt of LFM2.5-Audio or LFM3-Audio, and without it the model uses its default. The route's `speech.audio.done` timing reports `ttft_ms` only when first output audio occurs after the input stream ends. If output audio starts before the input stream closes, `ttft_ms` is `null`, `first_audio_before_input_end=true`, and `overlap_ms` reports how much earlier the first output arrived. `request_start_to_first_audio_ms` is also included for transport diagnostics.
 
 With `return_text=true` (or `1`), the stream also carries the text the model writes as it speaks, such as a spoken reply's words. `speech.text.delta` events carry the text written since the previous event, in order with the audio deltas (an event's text comes before its audio), and `speech.text.done` carries the whole text before `speech.audio.done`:
 
@@ -201,7 +202,7 @@ Models with revisable hypotheses, currently Phonon-2, may additionally emit
 `{"type":"transcript.text.partial","text":"..."}`. This is a whole provisional
 transcript to replace in the display, never append to the committed deltas.
 For these models, deltas contain finalized segments only. Other models retain
-their existing event behavior. See [Phonon-2](../../docs/models/parakeet_tdt.md#phonon-2-parakeet-tdt-variant).
+their existing event behavior. See [Phonon-2](../../docs/models/phonon2_asr.md).
 
 `stream=true` streams the *output* of an already-uploaded file: the whole
 recording is sent first, and the deltas describe decoding it. It can shorten
@@ -244,7 +245,80 @@ curl http://127.0.0.1:8080/v1/audio/transcriptions/details \
 
 Spans are sample offsets rather than seconds because that is what the models report; `sample_rate` is what converts them, which is why it only appears alongside them.
 
-`stream=true` is rejected with a 400 on this route: the SSE response carries transcript deltas only, so it has nowhere to put the detail arrays. Use `/v1/audio/transcriptions` for a streamed transcript.
+Model request options go in a JSON body's `options` object; a multipart `options` field is read only with `stream=true` ([below](#streaming-details)).
+
+### Streaming details
+
+With `stream=true` (a form field, or `"stream": true` in a JSON body) this route streams the same events as
+`/v1/audio/transcriptions` with `stream=true` and adds what the model reports while it decodes; for an ASR model the
+final event carries the fields of the response above. [`/v1/audio/transcriptions/live/details`](#post-v1audiotranscriptionslivedetails)
+does the same for live PCM.
+
+| Event | Sent when | Contents |
+|---|---|---|
+| `transcript.text.delta` / `transcript.text.partial` | as on the plain stream | unchanged |
+| `transcript.words.delta` | the model settles words while it decodes | `index` (where these words start in the final `words`), `words`: `word`, `start`, `end` (seconds), `start_sample`, `end_sample`, `confidence`; plus `sample_rate` |
+| `input_audio_buffer.speech_started` / `input_audio_buffer.speech_stopped` | the model reports voice activity (endpointing) | `audio_start_ms` / `audio_end_ms`, `sample`, `sample_rate` |
+| `transcript.text.segment` | the model closes a segment (endpointing) | `id` (`seg_<n>`, the index in the final `segments`), `start`, `end`, `start_sample`, `end_sample`, `confidence`, `text` where the segment carries it (Kroko's do not), `sample_rate` |
+| `transcript.text.done` | at the end (ASR models) | `text`, then `language`, `segments`, `speaker_turns`, `words` and `sample_rate` exactly as in the response above (only what the model produced), and `timing` (`ttft_ms`) |
+
+A diarization model (`task: "diar"`) streams on both details routes exactly as on the plain ones: `diarization.delta`
+events and a final `diarization.done` with the complete `speaker_turns`, `sample_rate` and `timing`
+([format](#post-v1audiotranscriptionslive)), not `transcript.text.done`.
+
+The event names are OpenAI's (Transcriptions: `transcript.text.segment`; Realtime: `input_audio_buffer.speech_*`);
+`transcript.words.delta` has no OpenAI counterpart. `confidence` is the model's value as in the response above (0 when
+the model gives none).
+
+Words lag the text: each word is sent once the model has settled it. Appended words (a model that commits words in
+pieces) and the words of a model that marks its word lists final (GigaAM keeps back the word it is still decoding) are
+sent as they come. A model that republishes its whole word list may still change the last word (Kroko extends its end
+and its text), so that word waits until a later word follows it, the phrase ends, or the stream ends. A phrase ends
+with a closed segment or the end of speech: the words that start before it are sent ahead of that
+`transcript.text.segment` or `speech_stopped` event. If a model later changes a word that was already sent (Kroko
+moves the end of a phrase's last word to the start of the next word, and may add punctuation), the word is sent again
+from its `index` once a later word settles it: a client keeps its words before `index` and replaces the rest with
+`words`. `words` is empty only when the model's list became shorter than what was sent. Applied in order, the deltas
+give the final `words`.
+
+Request options decide what the model produces, as on the non-streaming route: a model whose word timestamps are
+optional (`return_timestamps`, e.g. GigaAM) sends words only when the request turns them on, and a model that does not
+support them while streaming refuses the option. Request options:
+
+- `chunking_strategy`: OpenAI's `{"type":"server_vad","silence_duration_ms":N}` (form field or JSON body field) ends a
+  segment after N ms of silence; it becomes the model's `endpoint_silence_ms`. `threshold` 0.5 and `prefix_padding_ms`
+  are accepted (the whole stream is transcribed, there is no buffer to pad); `"auto"`, other types and settings are
+  refused with 400, as are values that do not read (`silence_duration_ms` and `prefix_padding_ms` are non-negative
+  integers). Without `stream=true` the field is ignored, as before. A model without an `endpoint_silence_ms` option refuses it with an
+  `error` event if it checks its options, and otherwise ignores it: Kroko ends phrases with `enable_endpoint` and its
+  own `rule1/2/3_*` options (e.g. `rule2_min_trailing_silence_sec`) instead.
+- `options`: model request options as a JSON object (form field; in a JSON body the existing `options` object), e.g.
+  `-F 'options={"return_timestamps":"true"}'`. A form field that is not a JSON object is refused with 400. Without
+  `stream=true` the form field is ignored, as before; a JSON body's `options` apply on both.
+
+```bash
+curl -N http://127.0.0.1:8080/v1/audio/transcriptions/details -F model=gigaam-v4-stream -F stream=true \
+  -F 'chunking_strategy={"type":"server_vad","silence_duration_ms":500}' \
+  -F 'options={"return_timestamps":"true"}' -F file=@meeting.wav
+```
+
+```text
+data: {"type":"input_audio_buffer.speech_started","audio_start_ms":994,"sample":15904,"sample_rate":16000}
+data: {"type":"transcript.text.delta","delta":"So."}
+data: {"type":"transcript.words.delta","index":0,"words":[{"word":"So.","start":1.16,"end":2.28,"start_sample":18560,"end_sample":36480,"confidence":0}],"sample_rate":16000}
+data: {"type":"transcript.text.segment","id":"seg_0","start":0,"end":2.304,"start_sample":0,"end_sample":36864,"confidence":0,"text":"So.","sample_rate":16000}
+...
+data: {"type":"transcript.text.done","text":"So. Okay. ...","segments":[{"start_sample":0,"end_sample":36864,"confidence":0,"text":"So."},...],"words":[...],"sample_rate":16000,"timing":{"ttft_ms":...}}
+data: [DONE]
+```
+
+Which models send what: `transcript.words.delta` comes from `gigaam_asr` (with `return_timestamps`; final word lists),
+`kroko_asr` (whole lists with an open last word), `sense_asr` and Parakeet TDT's Phonon streaming (appended words),
+Parakeet TDT's buffered streaming (whole lists without its provisional last word) and `crisperwhisper` with
+`return_timestamps` (whole lists, per window). `gigaam_asr` with `chunking_strategy` (or `endpoint_silence_ms`) and a
+streaming VAD in its session options also sends `speech_started` and `transcript.text.segment`, and `kroko_asr` with
+`enable_endpoint` sends `transcript.text.segment`. `nemotron_asr` returns its timestamps (one per token piece) only
+with the final result, so they appear in `transcript.text.done`.
 
 ## `POST /v1/batches/transcriptions`
 
@@ -393,6 +467,24 @@ proxy_buffering off;
 
 A browser cannot drive it: `fetch()` request streaming requires HTTP/2 and is half-duplex by specification — the whole request is sent before the response is processed. It is intended for native clients — `curl`, an `ffmpeg` pipe, or a backend service. A WebSocket transport would suit browsers and intermediaries better and could be added alongside this without changing it.
 
+## `POST /v1/audio/transcriptions/live/details`
+
+The live counterpart of [streaming details](#streaming-details): the same raw PCM input and query parameters as
+`/v1/audio/transcriptions/live`, and the events and final fields of `/v1/audio/transcriptions/details` with
+`stream=true`. `/v1/audio/transcriptions/live` itself is unchanged. Two more query parameters, URL-encoded JSON:
+
+| parameter | default | meaning |
+| --- | --- | --- |
+| `chunking_strategy` | unset | OpenAI's `{"type":"server_vad","silence_duration_ms":N}`, as above |
+| `options` | unset | model request options as a JSON object, e.g. `%7B%22return_timestamps%22%3A%22true%22%7D` (`{"return_timestamps":"true"}`) |
+
+```bash
+ffmpeg -i meeting.wav -ar 16000 -ac 1 -f s16le - | curl -N -X POST -H 'Expect:' -T - \
+  'http://127.0.0.1:8080/v1/audio/transcriptions/live/details?model=gigaam-v4-stream&sample_rate=16000&chunking_strategy=%7B%22type%22%3A%22server_vad%22%2C%22silence_duration_ms%22%3A500%7D&options=%7B%22return_timestamps%22%3A%22true%22%7D'
+```
+
+The deployment notes of the live route apply unchanged.
+
 ## `GET /v1/audio/voices?model=<id>`
 
 Lists cached voice IDs, configured model preset names, and shared `voice_dir`
@@ -448,6 +540,14 @@ curl http://127.0.0.1:8080/v1/tasks/run \
     }
   }'
 ```
+
+`voice_ref` takes the same shapes as on `/v1/audio/speech`: a server-local
+path, `{"type": "path", "path": "..."}`, or `{"type": "base64", "data": "..."}`
+with a Base64-encoded WAV or `data:audio/wav;base64,...` URI of at most 5 MiB.
+The inline form lets a client send a reference voice, for example the target
+speaker of a voice conversion, without the server having to store it on disk.
+A malformed `voice_ref`, or inline data that is not a readable WAV, returns HTTP 400. CLI request files and the batch and
+stream endpoints share this request format, so they accept it too.
 
 A result's artifacts (opaque payloads such as speaker embeddings or acoustic
 tokens) come back in an `artifacts` array. A request takes artifacts in the
@@ -508,12 +608,19 @@ By default the response is one JSON body, sent once the run is over:
 
 An event has the fields it carries: `partial_text`, `audio` (a WAV of that
 event's samples), `named_audio_outputs`, `word_timestamps` and, for a
-diarization model, `speaker_turns`, and always `is_final`. Events do not carry
-voice activity or artifacts, so an event can be just `{"is_final":false}`.
+diarization model, `speaker_turns`, and always `is_final`. With
+`"include_artifacts": true`, artifact outputs are included in `artifacts`, using
+the same id, kind, Base64 payload and metadata as the final result. Events do not carry voice activity,
+so an event can be just `{"is_final":false}`.
 `result` has the fields of the `/v1/tasks/run` result, except that its `timing`
 holds only `ttft_ms`: the time from the start of the run, after the model is
 free and loaded, to its first output (`null` for a diarization run that found
 no speaker).
+
+Set top-level `"include_artifacts": true` to include model artifacts in streamed
+events and count artifact-only events toward first-output timing. It defaults to
+false, preserving existing event fields and timing. This applies to both JSON
+and SSE streaming responses; final-result artifact serialization is unchanged.
 
 With `"stream_format": "sse"` at the top level of the body, the response is
 server-sent events instead, each written as the model produces it:
@@ -629,3 +736,78 @@ Response:
   "unloaded": ["pocket-tts", "qwen3-asr"]
 }
 ```
+
+## `POST /v1/recipes/run`
+
+Recipes connect named model roles. `GET /v1/recipes` lists available recipes
+and their required tasks and modes. With `stream: true`, this endpoint returns
+the same event/done SSE envelope as `/v1/tasks/stream`; set
+`include_artifacts: true` to include streamed video payloads.
+
+The `speaking-avatar` recipe connects a streaming TTS model to a streaming
+`gen` model through a bounded PCM pipe. It starts avatar generation
+while speech synthesis continues. Example with configured model IDs:
+
+```json
+{
+  "recipe": "speaking-avatar",
+  "stream": true,
+  "include_artifacts": true,
+  "models": {"tts": "chat-voice", "avatar": "chat-avatar"},
+  "request": {
+    "text": "Hello! How can I help you today?",
+    "voice_id": "american_english_female",
+    "options": {"avatar.reference_image_file": "/path/to/portrait.png"}
+  }
+}
+```
+
+Use `tts.` and `avatar.` prefixes for role-specific request options.
+`avatar_sample_rate` defaults to 16000. `speaking_speed` defaults to 1.0 and
+accepts values from 0.5 to 2.0. Other speeds require libsonic for pitch-preserving
+streaming tempo adjustment before both playback and avatar input. Normal speed
+bypasses the processor without loading libsonic. Different producer/consumer rates require
+libsoxr for continuous resampling; missing resampling support raises an error.
+The final response includes the complete synthesized audio for replay, while
+playback can begin from earlier streamed blocks.
+
+The `voice-chat-avatar` recipe connects three streaming roles: `conversation`
+(`s2s`), `tts` (`tts`) and `avatar` (`gen`). Conversation text is forwarded
+immediately and queued incrementally for TTS using the framework's UTF-8/tag-aware
+text chunker. TTS audio feeds the avatar while conversation generation continues;
+there is no complete-reply barrier between stages.
+
+Using model IDs from [the example config](../../examples/server/voice-chat-avatar.json):
+
+```json
+{
+  "recipe": "voice-chat-avatar",
+  "stream": true,
+  "include_artifacts": true,
+  "models": {
+    "conversation": "chat-conversation",
+    "tts": "chat-voice",
+    "avatar": "chat-avatar"
+  },
+  "request": {
+    "audio": "/path/to/question.wav",
+    "voice_id": "american_english_female",
+    "options": {
+      "conversation.return_codes": true,
+      "avatar.reference_image_file": "/path/to/portrait.png"
+    }
+  }
+}
+```
+
+Audio and portrait paths refer to files accessible to the server. Optional
+`request.text` is forwarded to the conversation model; LFM3 uses it as the
+system prompt, not as text to synthesize. Prefix conversation-specific options
+with `conversation.`. For LFM3, set
+`conversation.return_codes: true` to retain its reply artifact. On subsequent
+turns, send the accumulated `lfm3_audio.question` and `lfm3_audio.reply` artifacts
+in `request.artifacts`, as described in the
+[LFM3 conversation guide](../../docs/models/lfm3_audio.md). The recipe forwards
+input artifacts only to the conversation role and retains that role's output
+artifacts in its final response. All three roles require separate streaming
+sessions.

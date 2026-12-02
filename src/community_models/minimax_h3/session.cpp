@@ -135,7 +135,7 @@ runtime::TaskResult MiniMaxH3Session::run(const runtime::TaskRequest & request) 
         artifact.meta.emplace("width", std::to_string(generated.video->width));
         artifact.meta.emplace("height", std::to_string(generated.video->height));
         artifact.meta.emplace("frames", std::to_string(generated.video->frames));
-        artifact.meta.emplace("fps", std::to_string(generated.video->fps));
+        artifact.meta.emplace("fps", std::to_string(static_cast<int64_t>(generated.video->fps)));
         result.output_artifacts.push_back(std::move(artifact));
     }
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
@@ -248,6 +248,19 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_minimax_h3_loader() {
     config.family = kFamily;
     config.load_assets = load_minimax_h3_assets;
     config.create_session = create_minimax_h3_session;
+    config.package_load = [](const assets::ModelPackage & package) {
+        runtime::PackageLoadTarget out{kFamily, package.root, {}, {}};
+        if (package.format == "gguf") {
+            for (const auto & file : package.files) {
+                if (file.filename() == "dit.gguf" || file.filename() == "dit_int8.gguf") {
+                    out.model_path = package.root / file;
+                    return out;
+                }
+            }
+            throw std::runtime_error("MiniMax-H3 GGUF package has no dit.gguf or dit_int8.gguf entry");
+        }
+        return out;
+    };
     return runtime::make_spec_backed_voice_loader(std::move(config));
 }
 

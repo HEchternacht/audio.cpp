@@ -62,7 +62,11 @@ struct RequestDispatcher {
         response = state.handle_ui_voice_preview(request);
       } else if (request.method == "POST" &&
                  request.path == "/v1/models/load") {
+#if defined(AUDIOCPP_HAS_NATIVE_MODEL_MANAGER)
+        response = state.handle_package_model_load(request.body);
+#else
         response = state.handle_model_load(request.body);
+#endif
       } else if (request.method == "POST" &&
                  request.path == "/v1/models/unload") {
         response = state.handle_model_unload(request.body);
@@ -132,6 +136,12 @@ struct RequestDispatcher {
       else if (request.method == "POST" &&
                request.path == "/v1/audio/transcriptions/live") {
         response = state.handle_transcription_live(request);
+      }
+      // The live counterpart of /v1/audio/transcriptions/details: the same SSE
+      // shape plus the richer events, while the plain live route stays as it is.
+      else if (request.method == "POST" &&
+               request.path == "/v1/audio/transcriptions/live/details") {
+        response = state.handle_transcription_live(request, /*detail=*/true);
       } else if (request.method == "POST" && request.path == "/v1/tasks/run") {
         response = state.handle_generic_run(request.body);
       } else if (request.method == "POST" &&

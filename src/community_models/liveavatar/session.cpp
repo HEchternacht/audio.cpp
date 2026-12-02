@@ -39,14 +39,14 @@ engine::runtime::ModelMetadata make_metadata(const LiveAvatarAssets &) {
 }
 
 engine::runtime::VoiceArtifact make_video_artifact(
-    LiveAvatarVideoResult video,
+    engine::video::RgbVideoBuffer video,
     std::string id,
     std::unordered_map<std::string, std::string> meta = {}) {
     meta.emplace("format", "rgb24");
     meta.emplace("width", std::to_string(video.width));
     meta.emplace("height", std::to_string(video.height));
     meta.emplace("frames", std::to_string(video.frames));
-    meta.emplace("fps", std::to_string(video.fps));
+    meta.emplace("fps", std::to_string(static_cast<int64_t>(video.fps)));
     return engine::runtime::make_voice_artifact(
         engine::runtime::ArtifactKind::Custom,
         std::move(id),
@@ -54,7 +54,7 @@ engine::runtime::VoiceArtifact make_video_artifact(
         std::move(meta));
 }
 
-engine::runtime::TaskResult make_video_result(LiveAvatarVideoResult video) {
+engine::runtime::TaskResult make_video_result(engine::video::RgbVideoBuffer video) {
     engine::runtime::TaskResult result;
     result.output_artifacts.push_back(make_video_artifact(std::move(video), "liveavatar_video_rgb24"));
     return result;
@@ -181,7 +181,7 @@ void LiveAvatarSession::start_stream(const engine::runtime::TaskRequest & reques
     int64_t start_frame = 0;
     auto generated = pipeline_->generate(
         generation,
-        [&](LiveAvatarVideoResult chunk) {
+        [&](engine::video::RgbVideoBuffer chunk) {
             const int64_t frames = chunk.frames;
             std::unordered_map<std::string, std::string> meta;
             meta.emplace("chunk_index", std::to_string(chunk_index));
@@ -341,6 +341,24 @@ std::shared_ptr<engine::runtime::IVoiceModelLoader> make_liveavatar_loader() {
     public:
         std::string family() const override {
             return kFamily;
+        }
+
+        engine::runtime::PackageLoadTarget resolve_package_load(const assets::ModelPackage & package) const override {
+            engine::runtime::PackageLoadTarget out{kFamily, package.root, {}, {}};
+            if (package.format == "gguf") {
+                for (const auto & file : package.files) {
+                    if (file.extension() != ".gguf") continue;
+                    const auto name = file.filename().string();
+                    if (name.rfind("Wan2.2-S2V-Support-", 0) == 0) {
+                        out.load_options.emplace("liveavatar.support_gguf", file.generic_string());
+                    } else if (name.rfind("Wan2.2-S2V-VAE-", 0) == 0) {
+                        out.load_options.emplace("liveavatar.vae_gguf", file.generic_string());
+                    } else if (name.rfind("Wan2.2-S2V-14B-", 0) == 0) {
+                        out.load_options.emplace("liveavatar.denoiser_gguf", file.generic_string());
+                    }
+                }
+            }
+            return out;
         }
 
         engine::runtime::CapabilitySet advertised_capabilities() const override {

@@ -92,7 +92,7 @@ Status labels:
 | `firered_vad` | Done | --- | Pass (F32; VAD + Stream-VAD) | --- | --- |
 | `fish_audio` | Done | Pass | --- | Pass | Pass |
 | `fun_asr_nano` | Done | Pass | --- | Pass | Pass |
-| `gigaam_asr` | Done | --- | Pass | Pass | --- |
+| `gigaam_asr` | Done | --- | Pass | Pass | Pass (drift; v4) |
 | `glm_tts` | Done | Pass (TTS + clone) | --- | --- | Pass (ASR match, drift) |
 | `gradium_phonon` | Done | Pass | Pass (BF16 source) | --- | Pass (drift) |
 | `heartmula` | Done | Pass | --- | Pass (drift) | Pass (drift) |
@@ -124,7 +124,7 @@ Status labels:
 | `moss_transcribe_diarize` | Done | --- | Pass | --- | Pass |
 | `moss_tts_local` | Done | Pass | --- | Pass | Pass (ASR match, drift) |
 | `moss_tts_nano` | Done | Pass | --- | Pass | Pass (ASR match, drift) |
-| `mossformer2` | Done | --- | Pass (F32) | --- | --- |
+| `mossformer2` | Done | --- | Pass (F32/F16) | --- | --- |
 | `muscriptor` | Done | Pass | Pass | --- | --- |
 | `nemotron_3_diar` | Done | --- | Pass | --- | --- |
 | `nemotron_asr` | Done | Pass | --- | Pass | Pass (minor filler drift) |
@@ -144,6 +144,7 @@ Status labels:
 | `qwen3_tts` base | Done | Pass | Pass | Pass (ASR match, drift) | Pass (ASR match, drift) |
 | `qwen3_tts` custom voice | Done | Pass | --- | Pass (ASR match, drift) | Pass (ASR match, drift) |
 | `qwen3_tts` voice design | Done | Pass | --- | Pass (ASR match, drift) | Pass (ASR match, drift) |
+| `realtime_reuse` | Done | --- | Pass (F32) | --- | --- |
 | `reuse` | Done | --- | Pass (drift) | Pass (drift) | Pass (drift) |
 | `rvc` | Done | --- | --- | Pass | --- |
 | `sam_audio` | Done | --- | Pass | --- | --- |
